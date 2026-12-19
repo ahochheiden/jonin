@@ -130,6 +130,16 @@ impl EvalArena {
         EvalSpan { start, len }
     }
 
+    pub fn rewind(&mut self, span: EvalSpan) {
+        if span.len == 0 {
+            return;
+        }
+        let start = span.start as usize;
+        debug_assert_eq!(start + span.len as usize, self.tokens.len());
+        self.text.truncate(self.tokens[start].start as usize);
+        self.tokens.truncate(start);
+    }
+
     pub fn push_plain(&mut self, text: &str) -> EvalSpan {
         if text.is_empty() {
             return EvalSpan::EMPTY;
@@ -191,6 +201,24 @@ mod tests {
                 (TokenKind::Variable, "out"),
             ]
         );
+    }
+
+    #[test]
+    fn eval_arena_rewind_drops_last_span() {
+        let mut arena = EvalArena::default();
+        let kept = arena.push_plain("kept");
+        let start = arena.begin();
+        arena.push_literal(start, "dir/");
+        arena.push_variable("name");
+        let dropped = arena.finish(start);
+        arena.rewind(dropped);
+        arena.rewind(EvalSpan::EMPTY);
+        assert_eq!(arena.raw_text(), b"kept");
+        assert_eq!(arena.raw_tokens().len(), 1);
+
+        let next = arena.push_plain("next");
+        assert_eq!(arena.as_single_literal(kept), Some("kept"));
+        assert_eq!(arena.as_single_literal(next), Some("next"));
     }
 
     #[test]

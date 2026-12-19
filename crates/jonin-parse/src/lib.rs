@@ -1,11 +1,19 @@
 pub mod lexer;
+pub mod parser;
 
-use jonin_graph::Graph;
+use jonin_graph::{Graph, PathStyle};
 
 pub use lexer::{Lexer, ParseError, Token};
+pub use parser::{DiskFileReader, FileReader, ManifestParser};
 
-pub fn parse_str(_input: &str) -> Result<Graph, ParseError> {
-    Ok(Graph::new())
+pub fn parse_str(input: &str) -> Result<Graph, ParseError> {
+    let reader = DiskFileReader;
+    ManifestParser::new(&reader, PathStyle::NATIVE).parse_bytes("input", input.as_bytes())
+}
+
+pub fn parse_file(path: &str) -> Result<Graph, ParseError> {
+    let reader = DiskFileReader;
+    ManifestParser::new(&reader, PathStyle::NATIVE).parse_file(path)
 }
 
 #[cfg(test)]

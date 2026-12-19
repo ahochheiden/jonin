@@ -402,10 +402,15 @@ impl GraphBuilder {
         if self.rule_names.contains_key(&name) {
             return Err(GraphError::DuplicateRule(name));
         }
-        let id = RuleId(u16::try_from(self.rules.len()).expect("rule count exceeds u16::MAX"));
-        self.rule_names.insert(name.clone(), id);
-        self.rules.push(RuleDef { name, bindings });
+        let id = self.add_scoped_rule(name.clone(), bindings);
+        self.rule_names.insert(name, id);
         Ok(id)
+    }
+
+    pub fn add_scoped_rule(&mut self, name: String, bindings: BindingRange) -> RuleId {
+        let id = RuleId(u16::try_from(self.rules.len()).expect("rule count exceeds u16::MAX"));
+        self.rules.push(RuleDef { name, bindings });
+        id
     }
 
     pub fn find_rule(&self, name: &str) -> Option<RuleId> {

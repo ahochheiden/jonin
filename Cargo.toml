@@ -18,6 +18,7 @@ rust-version = "1.101"
 license = "MPL-2.0"
 
 [workspace.dependencies]
+hashbrown = "0.16"
 jonin-graph = { path = "crates/jonin-graph" }
 jonin-parse = { path = "crates/jonin-parse" }
 jonin-fs = { path = "crates/jonin-fs" }

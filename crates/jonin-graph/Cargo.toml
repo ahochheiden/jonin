@@ -10,3 +10,4 @@ description = "Flat SoA/CSR build graph, path arena, and binary snapshot format 
 workspace = true
 
 [dependencies]
+hashbrown = { workspace = true }

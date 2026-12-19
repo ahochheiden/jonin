@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 jonin-graph = { workspace = true }
+memchr = { workspace = true }

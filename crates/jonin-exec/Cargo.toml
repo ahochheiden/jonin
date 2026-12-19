@@ -1,0 +1,14 @@
+[package]
+name = "jonin-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Synchronous Executor seam and local process runner for jonin"
+
+[lints]
+workspace = true
+
+[dependencies]
+jonin-fs = { workspace = true }
+jonin-graph = { workspace = true }

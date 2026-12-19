@@ -1,0 +1,13 @@
+[package]
+name = "jonin-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "HashFS and Watchman-backed filesystem view for jonin"
+
+[lints]
+workspace = true
+
+[dependencies]
+jonin-graph = { workspace = true }

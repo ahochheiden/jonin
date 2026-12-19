@@ -1,0 +1,17 @@
+[package]
+name = "jonin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A fast, drop-in Ninja-compatible build runner with Watchman and memory-aware scheduling"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "jonin"
+path = "src/main.rs"
+
+[dependencies]
+jonin-core = { workspace = true }

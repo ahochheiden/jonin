@@ -1,0 +1,18 @@
+[package]
+name = "jonin-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core build orchestrator for jonin"
+
+[lints]
+workspace = true
+
+[dependencies]
+jonin-exec = { workspace = true }
+jonin-fs = { workspace = true }
+jonin-graph = { workspace = true }
+jonin-parse = { workspace = true }
+jonin-sched = { workspace = true }
+jonin-state = { workspace = true }

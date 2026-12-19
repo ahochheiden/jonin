@@ -1,0 +1,13 @@
+[package]
+name = "jonin-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified build-hash DB, depfile parsers, and .ninja_log/.ninja_deps compat for jonin"
+
+[lints]
+workspace = true
+
+[dependencies]
+jonin-graph = { workspace = true }

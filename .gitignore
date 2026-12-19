@@ -1,0 +1,25 @@
+# Build artifacts
+/target/
+/artifacts/
+**/*.rs.bk
+
+# Editor/IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.*.sw?
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment
+.env
+.env.*
+
+# Personal preferences
+CLAUDE.local.md
+.claude/

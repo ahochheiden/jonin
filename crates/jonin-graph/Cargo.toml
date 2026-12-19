@@ -1,0 +1,12 @@
+[package]
+name = "jonin-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Flat SoA/CSR build graph, path arena, and binary snapshot format for jonin"
+
+[lints]
+workspace = true
+
+[dependencies]

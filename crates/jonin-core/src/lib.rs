@@ -2,13 +2,16 @@ use std::path::PathBuf;
 
 pub use jonin_exec::{ActionResult, ActionSpec, Executor, TaskHandle};
 pub use jonin_fs::{Digest, FileState, FsView};
-pub use jonin_graph::{EdgeId, Graph, NodeId, PoolId, RuleId};
-pub use jonin_parse::ParseError;
+pub use jonin_graph::{
+    decode_snapshot, encode_snapshot, read_snapshot, write_snapshot, EdgeId, Graph, NodeId, PoolId,
+    RuleId, ScopeId, SnapshotError,
+};
+pub use jonin_parse::{parse_file, parse_str, ParseError};
 pub use jonin_sched::{Bucket, MemoryPressure, Scheduler};
 pub use jonin_state::{BuildDb, BuildHash, BuildRecord};
 
-/// Ninja-compatible version reported by `--version` for build-generator feature checks.
-pub const COMPAT_NINJA_VERSION: &str = "1.12.1";
+/// Ninja compatible version reported by `--version`.
+pub const COMPAT_NINJA_VERSION: &str = "1.14.0";
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {

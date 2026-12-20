@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/bench-compare",
   "crates/jonin-graph",
   "crates/jonin-parse",
   "crates/jonin-fs",

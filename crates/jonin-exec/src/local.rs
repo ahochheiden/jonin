@@ -232,9 +232,63 @@ fn execute_one(spec: &ActionSpec) -> ActionResult {
 fn build_shell_command(command: &str) -> Command {
     use std::os::windows::process::CommandExt;
 
+    if let Some((prog, rest)) = split_direct_windows_command(command) {
+        let mut cmd = Command::new(prog);
+        if !rest.is_empty() {
+            cmd.raw_arg(rest);
+        }
+        return cmd;
+    }
+
     let mut cmd = Command::new("cmd.exe");
     cmd.raw_arg(format!("/s /c \"{command}\""));
     cmd
+}
+
+#[cfg(any(windows, test))]
+const CMD_BUILTINS: &[&str] = &[
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+    "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+    "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+    "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+];
+
+#[cfg(any(windows, test))]
+fn split_direct_windows_command(command: &str) -> Option<(&str, &str)> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (prog, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end_quote = after_quote.find('"')?;
+        (
+            &after_quote[..end_quote],
+            after_quote[end_quote + 1..].trim_start(),
+        )
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        (&trimmed[..end], trimmed[end..].trim_start())
+    };
+
+    if prog.is_empty() {
+        return None;
+    }
+
+    if Path::new(prog)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        return None;
+    }
+    let lower = prog.to_ascii_lowercase();
+    if CMD_BUILTINS.binary_search(&lower.as_str()).is_ok() {
+        return None;
+    }
+
+    Some((prog, rest))
 }
 
 #[cfg(not(windows))]
@@ -340,5 +394,24 @@ mod tests {
         assert!(!String::from_utf8_lossy(&res.output).contains("Note: including file:"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_direct_command_split_and_sorted_builtins() {
+        assert!(CMD_BUILTINS.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            split_direct_windows_command("\"C:\\bin\\clang-cl.exe\" -O2 -c a.c"),
+            Some(("C:\\bin\\clang-cl.exe", "-O2 -c a.c"))
+        );
+        assert_eq!(
+            split_direct_windows_command("rustc --version"),
+            Some(("rustc", "--version"))
+        );
+        assert_eq!(split_direct_windows_command("copy /y a b"), None);
+        assert_eq!(split_direct_windows_command("script.bat --flag"), None);
+        assert_eq!(
+            split_direct_windows_command("python.exe -DMALLOC_H='<malloc.h>' 50% & x"),
+            Some(("python.exe", "-DMALLOC_H='<malloc.h>' 50% & x"))
+        );
     }
 }

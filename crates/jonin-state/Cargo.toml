@@ -10,5 +10,5 @@ description = "Unified build-hash DB, depfile parsers, and .ninja_log/.ninja_dep
 workspace = true
 
 [dependencies]
+blake3 = { workspace = true }
 hashbrown = { workspace = true }
-jonin-graph = { workspace = true }

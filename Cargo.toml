@@ -19,6 +19,7 @@ rust-version = "1.101"
 license = "MPL-2.0"
 
 [workspace.dependencies]
+blake3 = "1"
 clap = { version = "4", features = ["derive", "env", "color"] }
 hashbrown = "0.16"
 memchr = "2"

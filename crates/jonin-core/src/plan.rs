@@ -1,0 +1,703 @@
+use std::fmt;
+
+use jonin_fs::{to_cached, FileState, HashFs};
+use jonin_graph::{edge_flags, EdgeId, Graph, NodeId};
+use jonin_state::{compute_build_hash, BuildDb, BuildHash};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    UnknownTarget(String),
+    MissingInput { path: String, needed_by: String },
+    DependencyCycle(String),
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTarget(t) => write!(f, "unknown target '{t}'"),
+            Self::MissingInput { path, needed_by } => {
+                write!(
+                    f,
+                    "'{path}', needed by '{needed_by}', missing and no known rule to make it"
+                )
+            }
+            Self::DependencyCycle(path) => write!(f, "dependency cycle: {path}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+#[derive(Debug, Clone)]
+pub struct DirtyReason {
+    pub edge: EdgeId,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+pub struct BuildPlan {
+    pub wanted_edges: Vec<EdgeId>,
+    pub dirty_edges: Vec<EdgeId>,
+    pub explanations: Vec<DirtyReason>,
+}
+
+/// Resolve requested targets (or defaults/roots), detect cycles, and compute dirty edges.
+pub fn compute_plan(
+    graph: &Graph,
+    fs: &HashFs,
+    db: &BuildDb,
+    requested_targets: &[String],
+    collect_explanations: bool,
+) -> Result<BuildPlan, PlanError> {
+    let target_nodes = resolve_targets(graph, requested_targets)?;
+    let topo_edges = collect_wanted_edges(graph, &target_nodes)?;
+
+    let mut is_dirty = vec![false; graph.edge_count()];
+    let mut dirty_edges = Vec::new();
+    let mut explanations = Vec::new();
+    let mut cmd_scratch = String::new();
+
+    for &edge in &topo_edges {
+        let reason = check_edge_dirty(
+            graph,
+            fs,
+            db,
+            edge,
+            &is_dirty,
+            collect_explanations,
+            &mut cmd_scratch,
+        )?;
+        if let Some(why) = reason {
+            is_dirty[edge.0 as usize] = true;
+            if !graph.is_phony_edge(edge) {
+                dirty_edges.push(edge);
+            }
+            if collect_explanations {
+                explanations.push(DirtyReason { edge, reason: why });
+            }
+        }
+    }
+
+    Ok(BuildPlan {
+        wanted_edges: topo_edges,
+        dirty_edges,
+        explanations,
+    })
+}
+
+fn resolve_targets(graph: &Graph, requested: &[String]) -> Result<Vec<NodeId>, PlanError> {
+    if !requested.is_empty() {
+        let mut nodes = Vec::with_capacity(requested.len());
+        for name in requested {
+            let id = graph
+                .find_node(name)
+                .ok_or_else(|| PlanError::UnknownTarget(name.clone()))?;
+            nodes.push(id);
+        }
+        return Ok(nodes);
+    }
+
+    if !graph.defaults.is_empty() {
+        return Ok(graph.defaults.clone());
+    }
+
+    let mut roots = Vec::new();
+    for n in 0..graph.node_count() {
+        let nid = NodeId(n as u32);
+        if graph.node_in_edge(nid).is_some() && graph.node_out_edges(nid).is_empty() {
+            roots.push(nid);
+        }
+    }
+    Ok(roots)
+}
+
+fn collect_wanted_edges(graph: &Graph, roots: &[NodeId]) -> Result<Vec<EdgeId>, PlanError> {
+    const UNVISITED: u8 = 0;
+    const VISITING: u8 = 1;
+    const VISITED: u8 = 2;
+
+    let mut state = vec![UNVISITED; graph.edge_count()];
+    let mut order = Vec::new();
+    let mut stack: Vec<(EdgeId, usize, bool)> = Vec::new();
+
+    for &root in roots {
+        let Some(edge) = graph.node_in_edge(root) else {
+            continue;
+        };
+        if state[edge.0 as usize] != UNVISITED {
+            continue;
+        }
+        state[edge.0 as usize] = VISITING;
+        stack.push((edge, 0, false));
+
+        while let Some((cur, idx, in_validations)) = stack.last_mut() {
+            let cur_edge = *cur;
+            let deps = if *in_validations {
+                graph.edge_validations(cur_edge)
+            } else {
+                graph.edge_all_inputs(cur_edge)
+            };
+
+            if *idx < deps.len() {
+                let dep_node = deps[*idx];
+                *idx += 1;
+                if let Some(dep_edge) = graph.node_in_edge(dep_node) {
+                    match state[dep_edge.0 as usize] {
+                        VISITED => {}
+                        VISITING => {
+                            return Err(PlanError::DependencyCycle(cycle_path(
+                                graph, &stack, dep_edge, dep_node,
+                            )));
+                        }
+                        _ => {
+                            state[dep_edge.0 as usize] = VISITING;
+                            stack.push((dep_edge, 0, false));
+                        }
+                    }
+                }
+            } else if !*in_validations && !graph.edge_validations(cur_edge).is_empty() {
+                *in_validations = true;
+                *idx = 0;
+            } else {
+                state[cur_edge.0 as usize] = VISITED;
+                order.push(cur_edge);
+                stack.pop();
+            }
+        }
+    }
+
+    Ok(order)
+}
+
+fn check_edge_dirty(
+    graph: &Graph,
+    fs: &HashFs,
+    db: &BuildDb,
+    edge: EdgeId,
+    is_dirty: &[bool],
+    explain: bool,
+    cmd_scratch: &mut String,
+) -> Result<Option<String>, PlanError> {
+    let reason = edge_dirty_reason(graph, fs, db, edge, is_dirty, explain, cmd_scratch)?;
+    if reason.is_some() && !graph.is_phony_edge(edge) {
+        check_order_only_inputs(graph, fs, edge)?;
+    }
+    Ok(reason)
+}
+
+fn edge_dirty_reason(
+    graph: &Graph,
+    fs: &HashFs,
+    db: &BuildDb,
+    edge: EdgeId,
+    is_dirty: &[bool],
+    explain: bool,
+    cmd_scratch: &mut String,
+) -> Result<Option<String>, PlanError> {
+    let ei = edge.0 as usize;
+    let is_phony = graph.edge_flags[ei] & edge_flags::PHONY != 0;
+    let explicit_and_implicit_count =
+        (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+    let all_inputs = graph.edge_all_inputs(edge);
+    let non_order_inputs = &all_inputs[..explicit_and_implicit_count];
+    let outputs = graph.edge_all_outputs(edge);
+    let primary_out = outputs.first().map_or("", |&nid| graph.node_path(nid));
+
+    let mut max_input_mtime = i64::MIN;
+    let mut dirty_input_path: Option<&str> = None;
+
+    for &in_node in non_order_inputs {
+        if let Some(in_edge) = graph.node_in_edge(in_node) {
+            if is_dirty[in_edge.0 as usize] && dirty_input_path.is_none() {
+                dirty_input_path = Some(graph.node_path(in_node));
+            }
+            if let Some(st) = fs.node_state(in_node) {
+                if st.exists && st.mtime_nanos > max_input_mtime {
+                    max_input_mtime = st.mtime_nanos;
+                }
+            }
+        } else {
+            let st = fs.node_state(in_node).unwrap_or_default();
+            if !st.exists {
+                if is_phony {
+                    if dirty_input_path.is_none() {
+                        dirty_input_path = Some(graph.node_path(in_node));
+                    }
+                } else {
+                    return Err(PlanError::MissingInput {
+                        path: graph.node_path(in_node).to_owned(),
+                        needed_by: primary_out.to_owned(),
+                    });
+                }
+            } else if st.mtime_nanos > max_input_mtime {
+                max_input_mtime = st.mtime_nanos;
+            }
+        }
+    }
+
+    let alias_inputs = phony_alias_inputs(graph, fs, non_order_inputs);
+    for &in_node in &alias_inputs {
+        let st = fs.node_state(in_node).unwrap_or_default();
+        if st.exists && st.mtime_nanos > max_input_mtime {
+            max_input_mtime = st.mtime_nanos;
+        }
+    }
+
+    if let Some(in_path) = dirty_input_path {
+        return Ok(Some(if explain {
+            format!("output {primary_out}: input {in_path} is dirty")
+        } else {
+            String::new()
+        }));
+    }
+
+    if is_phony {
+        let missing_output = outputs
+            .iter()
+            .any(|&out| !fs.node_state(out).unwrap_or_default().exists);
+        if all_inputs.is_empty() && missing_output {
+            return Ok(Some(if explain {
+                format!("output {primary_out} of phony edge with no inputs doesn't exist")
+            } else {
+                String::new()
+            }));
+        }
+        return Ok(None);
+    }
+
+    let mut min_output_mtime = i64::MAX;
+    for &out_node in outputs {
+        let st = fs.node_state(out_node).unwrap_or_default();
+        if !st.exists {
+            return Ok(Some(if explain {
+                format!("output {} doesn't exist", graph.node_path(out_node))
+            } else {
+                String::new()
+            }));
+        }
+        if st.mtime_nanos < min_output_mtime {
+            min_output_mtime = st.mtime_nanos;
+        }
+    }
+
+    let is_restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
+    let is_generator = graph.edge_flags[ei] & edge_flags::GENERATOR != 0;
+    if let Some(rec) = db.get_record(primary_out) {
+        if rec.hash != BuildHash(0) {
+            expand_hash_command(graph, edge, cmd_scratch);
+            let live_hash = compute_build_hash(
+                cmd_scratch,
+                outputs.iter().map(|&n| graph.node_path(n)),
+                non_order_inputs
+                    .iter()
+                    .chain(&alias_inputs)
+                    .chain(digested_outputs(fs, outputs))
+                    .map(|&n| {
+                        let st = fs.node_state(n).unwrap_or_default();
+                        (graph.node_path(n), to_cached(st))
+                    }),
+                db.record_deps(rec).map(|dep| {
+                    let st: FileState = fs.path_state(graph, dep).unwrap_or_default();
+                    (dep, to_cached(st))
+                }),
+            );
+            if live_hash != rec.hash {
+                return Ok(Some(if explain {
+                    format!("output {primary_out}: build hash changed")
+                } else {
+                    String::new()
+                }));
+            }
+            if !is_restat && max_input_mtime > min_output_mtime && !has_digest(fs, non_order_inputs)
+            {
+                return Ok(Some(if explain {
+                    format!("output {primary_out} older than most recent input")
+                } else {
+                    String::new()
+                }));
+            }
+            return Ok(None);
+        }
+
+        for dep in db.record_deps(rec) {
+            let st = fs.path_state(graph, dep).unwrap_or_default();
+            if !st.exists {
+                return Ok(Some(if explain {
+                    format!("output {primary_out}: discovered dep {dep} is missing")
+                } else {
+                    String::new()
+                }));
+            }
+            if st.mtime_nanos > max_input_mtime {
+                max_input_mtime = st.mtime_nanos;
+            }
+        }
+    } else if !is_generator {
+        return Ok(Some(if explain {
+            format!("command line not found in log for {primary_out}")
+        } else {
+            String::new()
+        }));
+    }
+
+    if max_input_mtime > min_output_mtime {
+        return Ok(Some(if explain {
+            format!("output {primary_out}: input is newer than output")
+        } else {
+            String::new()
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Expand the command of `edge` the way Ninja hashes it: the command line followed by the
+/// response file content, so a change to either one dirties the edge.
+pub(crate) fn expand_hash_command(graph: &Graph, edge: EdgeId, out: &mut String) {
+    graph.expand_edge_var(edge, "command", out);
+    let mut content = String::new();
+    if graph.expand_edge_var(edge, "rspfile_content", &mut content) && !content.is_empty() {
+        out.push_str(";rspfile=");
+        out.push_str(&content);
+    }
+}
+
+fn alias_edge(graph: &Graph, fs: &HashFs, node: NodeId) -> Option<EdgeId> {
+    let edge = graph.node_in_edge(node)?;
+    let is_file = fs.node_state(node).is_some_and(|st| st.exists);
+    (graph.is_phony_edge(edge) && !is_file).then_some(edge)
+}
+
+/// Inputs reached through phony edges whose output is not a file. Ninja gives such an output
+/// the mtime of its newest input, so a change behind an alias dirties the edges that use it.
+pub(crate) fn phony_alias_inputs(graph: &Graph, fs: &HashFs, inputs: &[NodeId]) -> Vec<NodeId> {
+    let mut pending: Vec<EdgeId> = inputs
+        .iter()
+        .filter_map(|&node| alias_edge(graph, fs, node))
+        .collect();
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
+    while let Some(edge) = pending.pop() {
+        if seen.contains(&edge) {
+            continue;
+        }
+        seen.push(edge);
+        let ei = edge.0 as usize;
+        let count = (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+        for &node in &graph.edge_all_inputs(edge)[..count] {
+            match alias_edge(graph, fs, node) {
+                Some(inner) => pending.push(inner),
+                None => found.push(node),
+            }
+        }
+    }
+    found
+}
+
+/// Outputs that have a content digest. They go into the build hash after the inputs, so an
+/// output whose content changed is rebuilt and one that was only touched is not.
+pub(crate) fn digested_outputs<'a>(
+    fs: &'a HashFs,
+    outputs: &'a [NodeId],
+) -> impl Iterator<Item = &'a NodeId> {
+    outputs
+        .iter()
+        .filter(|&&node| fs.node_state(node).is_some_and(|st| st.digest.is_some()))
+}
+
+fn has_digest(fs: &HashFs, inputs: &[NodeId]) -> bool {
+    inputs
+        .iter()
+        .any(|&node| fs.node_state(node).is_some_and(|st| st.digest.is_some()))
+}
+
+/// Ninja refuses to build an edge whose order only input is missing and has no rule.
+fn check_order_only_inputs(graph: &Graph, fs: &HashFs, edge: EdgeId) -> Result<(), PlanError> {
+    let ei = edge.0 as usize;
+    let count = (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+    for &node in &graph.edge_all_inputs(edge)[count..] {
+        let exists = fs.node_state(node).is_some_and(|st| st.exists);
+        if graph.node_in_edge(node).is_none() && !exists {
+            let needed_by = graph.edge_all_outputs(edge).first();
+            return Err(PlanError::MissingInput {
+                path: graph.node_path(node).to_owned(),
+                needed_by: needed_by
+                    .map_or_else(String::new, |&out| graph.node_path(out).to_owned()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn cycle_path(
+    graph: &Graph,
+    stack: &[(EdgeId, usize, bool)],
+    cycle_edge: EdgeId,
+    cycle_node: NodeId,
+) -> String {
+    let start = stack
+        .iter()
+        .position(|&(edge, ..)| edge == cycle_edge)
+        .unwrap_or(0);
+    let mut path = graph.node_path(cycle_node).to_owned();
+    for &(edge, next, in_validations) in &stack[start..] {
+        let deps = if in_validations {
+            graph.edge_validations(edge)
+        } else {
+            graph.edge_all_inputs(edge)
+        };
+        path.push_str(" -> ");
+        path.push_str(graph.node_path(deps[next - 1]));
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::thread;
+    use std::time::Duration;
+
+    use jonin_fs::{to_cached, WatchmanMode};
+    use jonin_parse::parse_str;
+    use jonin_state::{compute_build_hash, BuildRecord};
+
+    use super::*;
+
+    #[test]
+    fn plan_detects_clean_dirty_and_missing_input() {
+        let dir = std::env::temp_dir().join(format!("jonin-plan-basic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+
+        let manifest = "rule cc\n  command = cc -c $in -o $out\nbuild a.o: cc a.c\ndefault a.o\n";
+        let graph = parse_str(manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let mut hfs = HashFs::new(dir.clone(), graph.node_count(), false);
+        hfs.sync(&graph, &db, WatchmanMode::Off).expect("sync");
+
+        let unrecorded = compute_plan(&graph, &hfs, &db, &[], true).expect("plan unrecorded");
+        assert_eq!(unrecorded.dirty_edges, vec![EdgeId(0)]);
+        assert!(unrecorded.explanations[0]
+            .reason
+            .contains("not found in log"));
+
+        db.insert_record("a.o", BuildRecord::default());
+        let plan = compute_plan(&graph, &hfs, &db, &[], true).expect("plan clean");
+        assert_eq!(plan.dirty_edges, Vec::<EdgeId>::new());
+
+        fs::remove_file(dir.join("a.o")).expect("remove a.o");
+        let mut hfs2 = HashFs::new(dir.clone(), graph.node_count(), false);
+        hfs2.sync(&graph, &db, WatchmanMode::Off).expect("sync 2");
+        let plan2 = compute_plan(&graph, &hfs2, &db, &[], true).expect("plan missing out");
+        assert_eq!(plan2.dirty_edges, vec![EdgeId(0)]);
+        assert!(plan2.explanations[0].reason.contains("doesn't exist"));
+
+        fs::remove_file(dir.join("a.c")).expect("remove a.c");
+        let mut hfs3 = HashFs::new(dir.clone(), graph.node_count(), false);
+        hfs3.sync(&graph, &db, WatchmanMode::Off).expect("sync 3");
+        let err = compute_plan(&graph, &hfs3, &db, &[], false).expect_err("missing input");
+        assert!(matches!(err, PlanError::MissingInput { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jonin-plan-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn plan_dir(
+        dir: &std::path::Path,
+        manifest: &str,
+        db: &BuildDb,
+    ) -> Result<BuildPlan, PlanError> {
+        let graph = parse_str(manifest).expect("parse");
+        let mut hfs = HashFs::new(dir.to_path_buf(), graph.node_count(), false);
+        hfs.sync(&graph, db, WatchmanMode::Off).expect("sync");
+        compute_plan(&graph, &hfs, db, &[], true)
+    }
+
+    fn hash_record(dir: &std::path::Path, manifest: &str, command: &str) -> BuildRecord {
+        let graph = parse_str(manifest).expect("parse");
+        let mut hfs = HashFs::new(dir.to_path_buf(), graph.node_count(), false);
+        hfs.sync(&graph, &BuildDb::new(), WatchmanMode::Off)
+            .expect("sync");
+        let input = to_cached(
+            hfs.node_state(graph.find_node("a.c").expect("a.c"))
+                .expect("state"),
+        );
+        BuildRecord {
+            hash: compute_build_hash(command, ["a.o"], [("a.c", input)], []),
+            ..BuildRecord::default()
+        }
+    }
+
+    #[test]
+    fn plan_phony_alias_tracks_inputs() {
+        let dir = scratch_dir("alias");
+        let manifest =
+            "rule cc\n  command = cc $out\nbuild alias: phony a.c\nbuild a.o: cc alias\ndefault a.o\n";
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+        let mut db = BuildDb::new();
+        db.insert_record("a.o", BuildRecord::default());
+
+        let clean = plan_dir(&dir, manifest, &db).expect("plan clean");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.c"), b"int b;").expect("edit a.c");
+        let dirty = plan_dir(&dir, manifest, &db).expect("plan dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(1)]);
+        assert!(dirty.explanations[0]
+            .reason
+            .contains("input is newer than output"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_phony_without_inputs_checks_output() {
+        let dir = scratch_dir("phony-file");
+        let manifest =
+            "rule cc\n  command = cc $out\nbuild have.h: phony\nbuild a.o: cc have.h\ndefault a.o\n";
+        fs::write(dir.join("have.h"), b"int a;").expect("write have.h");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+        let mut db = BuildDb::new();
+        db.insert_record("a.o", BuildRecord::default());
+
+        let clean = plan_dir(&dir, manifest, &db).expect("plan clean");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        fs::remove_file(dir.join("have.h")).expect("remove have.h");
+        let dirty = plan_dir(&dir, manifest, &db).expect("plan dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(1)]);
+        assert!(dirty.explanations[0]
+            .reason
+            .contains("of phony edge with no inputs doesn't exist"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_missing_order_only_input() {
+        let dir = scratch_dir("order-only");
+        let manifest = "rule cc\n  command = cc $out\nbuild a.o: cc a.c || gone.h\ndefault a.o\n";
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        let mut db = BuildDb::new();
+
+        let err = plan_dir(&dir, manifest, &db).expect_err("missing order only input");
+        assert_eq!(
+            err,
+            PlanError::MissingInput {
+                path: String::from("gone.h"),
+                needed_by: String::from("a.o"),
+            }
+        );
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+        db.insert_record("a.o", BuildRecord::default());
+        let clean = plan_dir(&dir, manifest, &db).expect("plan clean");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_output_older_than_input() {
+        let dir = scratch_dir("older");
+        let manifest = "rule cc\n  command = cc -c $in -o $out\nbuild a.o: cc a.c\n";
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        let mut db = BuildDb::new();
+        db.insert_record("a.o", hash_record(&dir, manifest, "cc -c a.c -o a.o"));
+
+        let dirty = plan_dir(&dir, manifest, &db).expect("plan dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
+        assert!(dirty.explanations[0]
+            .reason
+            .contains("older than most recent input"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_hashes_rspfile_content() {
+        let dir = scratch_dir("rspfile");
+        let rule = "rule r\n  command = r $out\n  rspfile = $out.rsp\n  rspfile_content = ";
+        let one = format!("{rule}one\nbuild a.o: r a.c\n");
+        let two = format!("{rule}two\nbuild a.o: r a.c\n");
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+        let mut db = BuildDb::new();
+        db.insert_record("a.o", hash_record(&dir, &one, "r a.o;rspfile=one"));
+
+        let clean = plan_dir(&dir, &one, &db).expect("plan clean");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        let dirty = plan_dir(&dir, &two, &db).expect("plan dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
+        assert!(dirty.explanations[0].reason.contains("build hash changed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_uses_build_hash_for_command_change_and_detects_cycles() {
+        let dir = std::env::temp_dir().join(format!("jonin-plan-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+
+        let manifest = "rule cc\n  command = cc -O2 -c $in -o $out\nbuild a.o: cc a.c\n";
+        let graph = parse_str(manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let mut hfs = HashFs::new(dir.clone(), graph.node_count(), false);
+        hfs.sync(&graph, &db, WatchmanMode::Off).expect("sync");
+
+        let in_node = graph.find_node("a.c").expect("a.c");
+        let in_state = to_cached(hfs.node_state(in_node).expect("state"));
+        let hash = compute_build_hash("cc -O2 -c a.c -o a.o", ["a.o"], [("a.c", in_state)], []);
+        db.insert_record(
+            "a.o",
+            BuildRecord {
+                hash,
+                ..BuildRecord::default()
+            },
+        );
+
+        let clean = compute_plan(&graph, &hfs, &db, &[], false).expect("clean hash");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        let changed_graph =
+            parse_str("rule cc\n  command = cc -O3 -c $in -o $out\nbuild a.o: cc a.c\n")
+                .expect("parse changed");
+        let mut hfs2 = HashFs::new(dir.clone(), changed_graph.node_count(), false);
+        hfs2.sync(&changed_graph, &db, WatchmanMode::Off)
+            .expect("sync 2");
+        let dirty = compute_plan(&changed_graph, &hfs2, &db, &[], true).expect("dirty hash");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
+        assert!(dirty.explanations[0].reason.contains("build hash changed"));
+
+        let cyclic = parse_str("rule r\n  command = true\nbuild a: r b\nbuild b: r a\n")
+            .expect("parse cycle");
+        let hfs3 = HashFs::new(dir.clone(), cyclic.node_count(), false);
+        let err = compute_plan(&cyclic, &hfs3, &db, &[String::from("a")], false)
+            .expect_err("cycle error");
+        assert_eq!(err.to_string(), "dependency cycle: a -> b -> a");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

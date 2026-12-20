@@ -2,12 +2,14 @@ mod cli;
 
 use std::env;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use jonin_core::{
-    parse_file, read_snapshot, write_snapshot, EdgeId, Graph, NodeId, COMPAT_NINJA_VERSION,
+    compute_plan, manifests_fresh, parse_file, read_snapshot, stat_path, to_cached, write_snapshot,
+    BuildDb, EdgeId, Graph, HashFs, LogLoadStatus, NinjaDepsLog, NinjaLog, NodeId, WatchmanMode,
+    COMPAT_NINJA_VERSION,
 };
 
 fn main() -> ExitCode {
@@ -39,6 +41,18 @@ fn main() -> ExitCode {
         }
     }
 
+    let watchman_mode = match cli.watchman.as_str() {
+        "auto" => WatchmanMode::Auto,
+        "force" => WatchmanMode::Force,
+        "off" => WatchmanMode::Off,
+        other => {
+            eprintln!(
+                "jonin: error: invalid --watchman mode '{other}' (expected auto, force, or off)"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
     if let Some(dir) = &cli.chdir {
         if let Err(err) = env::set_current_dir(dir) {
             eprintln!("jonin: fatal: chdir to '{}' - {err}", dir.display());
@@ -46,45 +60,173 @@ fn main() -> ExitCode {
         }
     }
 
-    let show_stats = cli.debug.iter().any(|m| m == "stats");
-    let start = Instant::now();
-    let (graph, loaded_from_snapshot) = match load_graph(&cli.file, cli.snapshot.as_deref()) {
-        Ok(res) => res,
-        Err(msg) => {
-            eprintln!("jonin: error: {msg}");
+    let base_dir = match env::current_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("jonin: fatal: current_dir failed: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let load_elapsed = start.elapsed();
 
-    if show_stats {
-        let source = if loaded_from_snapshot {
-            "snapshot"
-        } else {
-            "manifest"
+    let show_stats = cli.debug.iter().any(|m| m == "stats");
+    let explain = cli.debug.iter().any(|m| m == "explain");
+
+    let db_path = base_dir.join(".jonin_db");
+    let mut db = load_or_migrate_db(&base_dir, &db_path);
+
+    let load_start = Instant::now();
+    let (graph, loaded_from_snapshot) =
+        match load_graph(&base_dir, &cli.file, cli.snapshot.as_deref(), &mut db) {
+            Ok(res) => res,
+            Err(msg) => {
+                eprintln!("jonin: error: {msg}");
+                return ExitCode::FAILURE;
+            }
         };
-        eprintln!(
-            "jonin: loaded {source} in {:.3}ms ({} nodes, {} edges, {} rules, {} pools)",
-            load_elapsed.as_secs_f64() * 1000.0,
-            graph.node_count(),
-            graph.edge_count(),
-            graph.rule_count(),
-            graph.pool_count(),
-        );
-    }
+    let load_elapsed = load_start.elapsed();
 
     if let Some((tool, args)) = parsed.tool {
+        if !loaded_from_snapshot && cli.snapshot.is_some() {
+            let _ = db.write_file(&db_path);
+        }
+        if show_stats {
+            print_load_stats(
+                load_elapsed.as_secs_f64() * 1000.0,
+                loaded_from_snapshot,
+                &graph,
+            );
+        }
         return run_tool(&graph, &tool, &args);
     }
 
-    ExitCode::SUCCESS
+    let sync_start = Instant::now();
+    let mut hfs = HashFs::new(base_dir.clone(), graph.node_count(), cli.digest);
+    let sync_report = match hfs.sync(&graph, &db, watchman_mode) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("jonin: error: watchman sync failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sync_elapsed = sync_start.elapsed();
+
+    let plan_start = Instant::now();
+    let plan = match compute_plan(&graph, &hfs, &db, &cli.targets, explain) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("jonin: error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let plan_elapsed = plan_start.elapsed();
+
+    hfs.export_to_db(&graph, &mut db, &sync_report);
+    let _ = db.write_file(&db_path);
+
+    if explain {
+        for item in &plan.explanations {
+            eprintln!("jonin explain: {}", item.reason);
+        }
+    }
+
+    if show_stats {
+        print_load_stats(
+            load_elapsed.as_secs_f64() * 1000.0,
+            loaded_from_snapshot,
+            &graph,
+        );
+        eprintln!(
+            "jonin: sync {:.3}ms (watchman_delta={}, stats={}, changed={}), plan {:.3}ms ({} wanted, {} dirty)",
+            sync_elapsed.as_secs_f64() * 1000.0,
+            sync_report.used_watchman_delta,
+            sync_report.stat_count,
+            sync_report.watchman_changed_count,
+            plan_elapsed.as_secs_f64() * 1000.0,
+            plan.wanted_edges.len(),
+            plan.dirty_edges.len(),
+        );
+    }
+
+    if plan.dirty_edges.is_empty() {
+        if !cli.quiet {
+            println!("ninja: no work to do.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.dry_run {
+        let mut cmd = String::new();
+        let total = plan.dirty_edges.len();
+        for (i, &edge) in plan.dirty_edges.iter().enumerate() {
+            if !cli.quiet {
+                if cli.verbose {
+                    graph.expand_edge_var(edge, "command", &mut cmd);
+                    println!("[{}/{total}] {cmd}", i + 1);
+                } else {
+                    if !graph.expand_edge_var(edge, "description", &mut cmd) || cmd.is_empty() {
+                        graph.expand_edge_var(edge, "command", &mut cmd);
+                    }
+                    println!("[{}/{total}] {cmd}", i + 1);
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    eprintln!(
+        "jonin: {} dirty edge(s) ready (execution lands in Phase 3; pass -n for dry run)",
+        plan.dirty_edges.len()
+    );
+    ExitCode::FAILURE
 }
 
-fn load_graph(manifest: &Path, snapshot: Option<&Path>) -> Result<(Graph, bool), String> {
+fn load_or_migrate_db(base_dir: &Path, db_path: &Path) -> BuildDb {
+    match BuildDb::load_file(db_path) {
+        Ok(Some(Ok(db))) => return db,
+        Ok(Some(Err(err))) => eprintln!("jonin: warning: ignoring {}: {err}", db_path.display()),
+        Err(err) => eprintln!("jonin: warning: reading {}: {err}", db_path.display()),
+        Ok(None) => {}
+    }
+    let mut db = BuildDb::new();
+    let ninja_log_path = base_dir.join(".ninja_log");
+    let ninja_deps_path = base_dir.join(".ninja_deps");
+    if let Ok((log, LogLoadStatus::Loaded)) = NinjaLog::load(&ninja_log_path, false) {
+        let deps = NinjaDepsLog::load_file(&ninja_deps_path)
+            .ok()
+            .flatten()
+            .and_then(Result::ok);
+        db.import_ninja_logs(&log, deps.as_ref());
+    }
+    db
+}
+
+fn print_load_stats(ms: f64, from_snapshot: bool, graph: &Graph) {
+    let source = if from_snapshot {
+        "snapshot"
+    } else {
+        "manifest"
+    };
+    eprintln!(
+        "jonin: loaded {source} in {ms:.3}ms ({} nodes, {} edges, {} rules, {} pools)",
+        graph.node_count(),
+        graph.edge_count(),
+        graph.rule_count(),
+        graph.pool_count(),
+    );
+}
+
+fn load_graph(
+    base_dir: &Path,
+    manifest: &Path,
+    snapshot: Option<&Path>,
+    db: &mut BuildDb,
+) -> Result<(Graph, bool), String> {
     if let Some(snap_path) = snapshot {
         if snap_path.exists() {
             if let Ok(Ok(graph)) = read_snapshot(snap_path) {
-                return Ok((graph, true));
+                if manifests_fresh(base_dir, &graph.manifest_files, db) {
+                    return Ok((graph, true));
+                }
             }
         }
     }
@@ -93,6 +235,17 @@ fn load_graph(manifest: &Path, snapshot: Option<&Path>) -> Result<(Graph, bool),
         .to_str()
         .ok_or_else(|| format!("non UTF-8 manifest path '{}'", manifest.display()))?;
     let graph = parse_file(manifest_str).map_err(|err| err.to_string())?;
+
+    for mf in &graph.manifest_files {
+        let full = if Path::new(mf).is_absolute() {
+            PathBuf::from(mf)
+        } else {
+            base_dir.join(mf)
+        };
+        if let Ok(st) = stat_path(&full) {
+            db.set_file_state(mf, to_cached(st));
+        }
+    }
 
     if let Some(snap_path) = snapshot {
         write_snapshot(&graph, snap_path)

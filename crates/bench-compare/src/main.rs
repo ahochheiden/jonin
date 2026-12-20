@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -24,9 +25,16 @@ struct Args {
     #[arg(
         long,
         default_value_t = 30_000,
-        help = "Edge count for synthetic manifest"
+        help = "Edge count for parse benchmark"
     )]
     edges: usize,
+
+    #[arg(
+        long,
+        default_value_t = 5_000,
+        help = "Edge count with real files on disk for null build benchmark"
+    )]
+    null_edges: usize,
 
     #[arg(
         long,
@@ -35,7 +43,11 @@ struct Args {
     )]
     passes: usize,
 
-    #[arg(long, default_value = "parse", help = "Comma separated groups to run")]
+    #[arg(
+        long,
+        default_value = "parse,null",
+        help = "Comma separated groups to run (parse,null)"
+    )]
     only: String,
 }
 
@@ -58,7 +70,11 @@ fn default_jonin_path() -> PathBuf {
     workspace.join("target").join("release").join(bin)
 }
 
-fn generate_synthetic_manifest(dir: &Path, edge_count: usize) -> io::Result<()> {
+fn generate_synthetic_manifest(
+    dir: &Path,
+    edge_count: usize,
+    materialize_files: bool,
+) -> io::Result<()> {
     const SUBNINJA_COUNT: usize = 32;
     fs::create_dir_all(dir)?;
 
@@ -84,28 +100,60 @@ fn generate_synthetic_manifest(dir: &Path, edge_count: usize) -> io::Result<()> 
     writeln!(root)?;
 
     let per_sub = edge_count.div_ceil(SUBNINJA_COUNT);
+    if materialize_files {
+        fs::create_dir_all(dir.join("gen"))?;
+        fs::create_dir_all(dir.join("dist"))?;
+        fs::write(dir.join("gen/config.h"), b"#define CONFIG 1\n")?;
+    }
+
     for s in 0..SUBNINJA_COUNT {
         let sub_name = format!("sub_{s:02}.ninja");
         writeln!(root, "subninja {sub_name}")?;
+
+        if materialize_files {
+            fs::create_dir_all(dir.join(format!("src/m{s:02}")))?;
+            fs::create_dir_all(dir.join(format!("obj/m{s:02}")))?;
+        }
 
         let mut sub = BufWriter::new(File::create(dir.join(&sub_name))?);
         writeln!(sub, "mod_flags = -DMODULE_{s}")?;
         let start = s * per_sub;
         let end = ((s + 1) * per_sub).min(edge_count);
         for i in start..end {
+            let hdr_idx = i % 64;
             writeln!(
                 sub,
-                "build obj/m{s:02}/unit_{i:06}.o: cc src/m{s:02}/unit_{i:06}.cpp | src/m{s:02}/hdr_{:04}.h || gen/config.h",
-                i % 256
+                "build obj/m{s:02}/unit_{i:06}.o: cc src/m{s:02}/unit_{i:06}.cpp | src/m{s:02}/hdr_{hdr_idx:04}.h || gen/config.h",
             )?;
             if i % 8 == 0 {
                 writeln!(sub, "  cflags = $cflags $mod_flags -DUNIT_{i}")?;
+            }
+            if materialize_files {
+                fs::write(
+                    dir.join(format!("src/m{s:02}/unit_{i:06}.cpp")),
+                    b"int x = 1;\n",
+                )?;
+                if i - start < 64 {
+                    fs::write(
+                        dir.join(format!("src/m{s:02}/hdr_{hdr_idx:04}.h")),
+                        b"#pragma once\n",
+                    )?;
+                }
             }
         }
         sub.flush()?;
     }
 
-    writeln!(root, "build gen/config.h: phony")?;
+    if materialize_files {
+        thread::sleep(Duration::from_millis(25));
+        for i in 0..edge_count {
+            let s = i / per_sub;
+            fs::write(dir.join(format!("obj/m{s:02}/unit_{i:06}.o")), b"obj")?;
+        }
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("dist/libxul.dll"), b"dll")?;
+    }
+
     write!(root, "build dist/libxul.dll: link")?;
     for i in 0..edge_count {
         let s = i / per_sub;
@@ -116,7 +164,7 @@ fn generate_synthetic_manifest(dir: &Path, edge_count: usize) -> io::Result<()> 
     root.flush()
 }
 
-fn run_timed(bin: &Path, dir: &Path, args: &[&str]) -> io::Result<(Duration, Vec<u8>)> {
+fn run_timed(bin: &Path, dir: &Path, args: &[&str]) -> io::Result<(Duration, Vec<u8>, Vec<u8>)> {
     let start = Instant::now();
     let out = Command::new(bin)
         .current_dir(dir)
@@ -135,7 +183,7 @@ fn run_timed(bin: &Path, dir: &Path, args: &[&str]) -> io::Result<(Duration, Vec
             out.status
         )));
     }
-    Ok((elapsed, out.stdout))
+    Ok((elapsed, out.stdout, out.stderr))
 }
 
 fn median(samples: &mut [Duration]) -> Duration {
@@ -148,16 +196,17 @@ fn run_parse_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
     let work_dir = if let Some(dir) = &args.manifest_dir {
         dir.as_path()
     } else {
-        temp_dir = std::env::temp_dir().join(format!("jonin-bench-{}", std::process::id()));
-        generate_synthetic_manifest(&temp_dir, args.edges)?;
+        temp_dir = std::env::temp_dir().join(format!("jonin-bench-parse-{}", std::process::id()));
+        generate_synthetic_manifest(&temp_dir, args.edges, false)?;
         temp_dir.as_path()
     };
 
     let snap_path = work_dir.join(".jonin_graph_bench");
     let _ = fs::remove_file(&snap_path);
+    let _ = fs::remove_file(work_dir.join(".jonin_db"));
 
-    let (_, ninja_rules) = run_timed(ninja, work_dir, &["-t", "rules"])?;
-    let (_, jonin_rules) = run_timed(jonin, work_dir, &["-t", "rules"])?;
+    let (_, ninja_rules, _) = run_timed(ninja, work_dir, &["-t", "rules"])?;
+    let (_, jonin_rules, _) = run_timed(jonin, work_dir, &["-t", "rules"])?;
     let mut ninja_lines: Vec<&str> = std::str::from_utf8(&ninja_rules)
         .unwrap_or("")
         .lines()
@@ -205,15 +254,15 @@ fn run_parse_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
         "parse benchmark ({} edges, {passes} alternating passes, median):",
         args.edges
     );
-    println!("  {:<30} {:>10.2} ms  (1.00x)", "ninja -t rules", ninja_med);
+    println!("  {:<34} {:>10.2} ms  (1.00x)", "ninja -t rules", ninja_med);
     println!(
-        "  {:<30} {:>10.2} ms  ({:.2}x)",
+        "  {:<34} {:>10.2} ms  ({:.2}x)",
         "jonin -t rules (cold parse)",
         jonin_parse_med,
         ninja_med / jonin_parse_med
     );
     println!(
-        "  {:<30} {:>10.2} ms  ({:.2}x, snapshot {:.2} MiB)",
+        "  {:<34} {:>10.2} ms  ({:.2}x, snapshot {:.2} MiB)",
         "jonin -t rules (snapshot)",
         jonin_snap_med,
         ninja_med / jonin_snap_med,
@@ -221,6 +270,150 @@ fn run_parse_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
     );
 
     let _ = fs::remove_file(&snap_path);
+    let _ = fs::remove_file(work_dir.join(".jonin_db"));
+    if args.manifest_dir.is_none() {
+        let _ = fs::remove_dir_all(work_dir);
+    }
+    Ok(())
+}
+
+fn run_null_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
+    let temp_dir;
+    let work_dir = if let Some(dir) = &args.manifest_dir {
+        dir.as_path()
+    } else {
+        temp_dir = std::env::temp_dir().join(format!("jonin-bench-null-{}", std::process::id()));
+        generate_synthetic_manifest(&temp_dir, args.null_edges, true)?;
+        temp_dir.as_path()
+    };
+
+    let snap_path = work_dir.join(".jonin_graph_null");
+    let snap_str = snap_path.to_str().expect("UTF-8 snapshot path");
+    let _ = fs::remove_file(&snap_path);
+    let _ = fs::remove_file(work_dir.join(".jonin_db"));
+
+    let (_, ninja_out, _) = run_timed(ninja, work_dir, &["-n"])?;
+    let (_, jonin_out, _) = run_timed(jonin, work_dir, &["-n", "--watchman=off"])?;
+    let ninja_text = String::from_utf8_lossy(&ninja_out);
+    let jonin_text = String::from_utf8_lossy(&jonin_out);
+    if !ninja_text.contains("no work to do") || !jonin_text.contains("no work to do") {
+        return Err(io::Error::other(format!(
+            "null build not clean: ninja='{ninja_text}', jonin='{jonin_text}'"
+        )));
+    }
+
+    // Prime snapshot + db once.
+    let _ = run_timed(
+        jonin,
+        work_dir,
+        &["-n", "--watchman=off", "--snapshot", snap_str],
+    )?;
+
+    let passes = args.passes.max(1);
+    let mut ninja_times = Vec::with_capacity(passes);
+    let mut jonin_stat_times = Vec::with_capacity(passes);
+    let mut jonin_snap_stat_times = Vec::with_capacity(passes);
+
+    for pass in 0..passes {
+        if pass % 2 == 0 {
+            ninja_times.push(run_timed(ninja, work_dir, &["-n"])?.0);
+            jonin_stat_times.push(run_timed(jonin, work_dir, &["-n", "--watchman=off"])?.0);
+            jonin_snap_stat_times.push(
+                run_timed(
+                    jonin,
+                    work_dir,
+                    &["-n", "--watchman=off", "--snapshot", snap_str],
+                )?
+                .0,
+            );
+        } else {
+            jonin_snap_stat_times.push(
+                run_timed(
+                    jonin,
+                    work_dir,
+                    &["-n", "--watchman=off", "--snapshot", snap_str],
+                )?
+                .0,
+            );
+            jonin_stat_times.push(run_timed(jonin, work_dir, &["-n", "--watchman=off"])?.0);
+            ninja_times.push(run_timed(ninja, work_dir, &["-n"])?.0);
+        }
+    }
+
+    // Check if Watchman is running; if so, prime clock and measure Watchman delta mode.
+    let mut jonin_watchman_times = Vec::new();
+    let wm_prime = run_timed(
+        jonin,
+        work_dir,
+        &[
+            "-n",
+            "--watchman=force",
+            "--snapshot",
+            snap_str,
+            "-d",
+            "stats",
+        ],
+    );
+    if wm_prime.is_ok() {
+        let mut saw_delta = false;
+        for _ in 0..passes {
+            let (dur, _, stderr) = run_timed(
+                jonin,
+                work_dir,
+                &[
+                    "-n",
+                    "--watchman=force",
+                    "--snapshot",
+                    snap_str,
+                    "-d",
+                    "stats",
+                ],
+            )?;
+            if String::from_utf8_lossy(&stderr).contains("watchman_delta=true") {
+                saw_delta = true;
+            }
+            jonin_watchman_times.push(dur);
+        }
+        if !saw_delta {
+            jonin_watchman_times.clear();
+        }
+    }
+
+    let ninja_med = median(&mut ninja_times).as_secs_f64() * 1000.0;
+    let jonin_stat_med = median(&mut jonin_stat_times).as_secs_f64() * 1000.0;
+    let jonin_snap_stat_med = median(&mut jonin_snap_stat_times).as_secs_f64() * 1000.0;
+
+    println!(
+        "null build benchmark ({} materialized edges, {passes} alternating passes, median):",
+        args.null_edges
+    );
+    println!("  {:<34} {:>10.2} ms  (1.00x)", "ninja -n", ninja_med);
+    println!(
+        "  {:<34} {:>10.2} ms  ({:.2}x)",
+        "jonin -n (cold parse + rayon)",
+        jonin_stat_med,
+        ninja_med / jonin_stat_med
+    );
+    println!(
+        "  {:<34} {:>10.2} ms  ({:.2}x)",
+        "jonin -n (snapshot + rayon)",
+        jonin_snap_stat_med,
+        ninja_med / jonin_snap_stat_med
+    );
+    if jonin_watchman_times.is_empty() {
+        println!("  jonin -n (snapshot + watchman)      skipped (no watchman daemon running)");
+    } else {
+        let wm_med = median(&mut jonin_watchman_times).as_secs_f64() * 1000.0;
+        println!(
+            "  {:<34} {:>10.2} ms  ({:.2}x)",
+            "jonin -n (snapshot + watchman)",
+            wm_med,
+            ninja_med / wm_med
+        );
+    }
+
+    let _ = fs::remove_file(&snap_path);
+    let _ = fs::remove_file(work_dir.join(".jonin_db"));
     if args.manifest_dir.is_none() {
         let _ = fs::remove_dir_all(work_dir);
     }
@@ -237,6 +430,12 @@ fn main() {
         match group {
             "parse" => {
                 if let Err(err) = run_parse_group(&args, &ninja, &jonin) {
+                    eprintln!("bench-compare: {err}");
+                    std::process::exit(1);
+                }
+            }
+            "null" => {
+                if let Err(err) = run_null_group(&args, &ninja, &jonin) {
                     eprintln!("bench-compare: {err}");
                     std::process::exit(1);
                 }

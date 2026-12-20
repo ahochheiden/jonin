@@ -99,6 +99,20 @@ pub struct Cli {
     )]
     pub snapshot: Option<PathBuf>,
 
+    #[arg(
+        long = "watchman",
+        value_name = "MODE",
+        default_value = "auto",
+        help = "Watchman integration mode: auto, force, or off"
+    )]
+    pub watchman: String,
+
+    #[arg(
+        long = "digest",
+        help = "Enable blake3 content digests for early cutoff on changed files"
+    )]
+    pub digest: bool,
+
     #[arg(value_name = "TARGETS")]
     pub targets: Vec<String>,
 }

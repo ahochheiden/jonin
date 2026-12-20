@@ -1,14 +1,23 @@
+pub mod plan;
+
 use std::path::PathBuf;
 
 pub use jonin_exec::{ActionResult, ActionSpec, Executor, TaskHandle};
-pub use jonin_fs::{Digest, FileState, FsView};
+pub use jonin_fs::{
+    from_cached, manifests_fresh, stat_path, to_cached, Digest, FileState, FsView, HashFs,
+    SyncReport, WatchmanDelta, WatchmanMode,
+};
 pub use jonin_graph::{
     decode_snapshot, encode_snapshot, read_snapshot, write_snapshot, EdgeId, Graph, NodeId, PoolId,
     RuleId, ScopeId, SnapshotError,
 };
 pub use jonin_parse::{parse_file, parse_str, ParseError};
 pub use jonin_sched::{Bucket, MemoryPressure, Scheduler};
-pub use jonin_state::{BuildDb, BuildHash, BuildRecord};
+pub use jonin_state::{
+    compute_build_hash, hash_command, BuildDb, BuildHash, BuildRecord, CachedFileState, DbError,
+    DepsLogError, LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
+};
+pub use plan::{compute_plan, BuildPlan, DirtyReason, PlanError};
 
 /// Ninja compatible version reported by `--version`.
 pub const COMPAT_NINJA_VERSION: &str = "1.14.0";
@@ -20,6 +29,8 @@ pub struct BuildOptions {
     pub jobs: Option<usize>,
     pub dry_run: bool,
     pub keep_going: usize,
+    pub watchman: WatchmanMode,
+    pub use_digests: bool,
 }
 
 impl Default for BuildOptions {
@@ -30,6 +41,8 @@ impl Default for BuildOptions {
             jobs: None,
             dry_run: false,
             keep_going: 1,
+            watchman: WatchmanMode::Auto,
+            use_digests: false,
         }
     }
 }

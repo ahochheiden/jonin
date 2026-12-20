@@ -13,4 +13,4 @@ pub use depfile::{
 pub use ninja_deps::{
     ninja_mtime_to_unix_nanos, unix_nanos_to_ninja_mtime, DepsLogError, DepsRecord, NinjaDepsLog,
 };
-pub use ninja_log::{LogLoadStatus, NinjaLog, NinjaLogEntry};
+pub use ninja_log::{ninja_command_hash, LogLoadStatus, NinjaLog, NinjaLogEntry};

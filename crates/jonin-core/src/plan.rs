@@ -2,7 +2,7 @@ use std::fmt;
 
 use jonin_fs::{to_cached, FileState, HashFs};
 use jonin_graph::{edge_flags, EdgeId, Graph, NodeId};
-use jonin_state::{compute_build_hash, BuildDb, BuildHash};
+use jonin_state::{compute_build_hash, ninja_command_hash, BuildDb, BuildHash};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
@@ -318,6 +318,17 @@ fn edge_dirty_reason(
                 }));
             }
             return Ok(None);
+        }
+
+        if rec.command_hash != 0 && !is_generator {
+            expand_hash_command(graph, edge, cmd_scratch);
+            if ninja_command_hash(cmd_scratch) != rec.command_hash {
+                return Ok(Some(if explain {
+                    format!("command line changed for {primary_out}")
+                } else {
+                    String::new()
+                }));
+            }
         }
 
         if requires_deps && rec.discovered_deps.is_empty() && rec.output_mtime_nanos == 0 {
@@ -664,6 +675,39 @@ mod tests {
         let dirty = plan_dir(&dir, &two, &db).expect("plan dirty");
         assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
         assert!(dirty.explanations[0].reason.contains("build hash changed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_detects_command_change_in_migrated_log() {
+        use jonin_state::{NinjaLog, NinjaLogEntry};
+
+        let dir = scratch_dir("migrated");
+        let manifest = "rule cc\n  command = cc -O2 $out\nbuild a.o: cc a.c\n";
+        fs::write(dir.join("a.c"), b"int a;").expect("write a.c");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.o"), b"obj").expect("write a.o");
+        let mut log = NinjaLog::new();
+        log.record(NinjaLogEntry {
+            start_ms: 0,
+            end_ms: 10,
+            mtime: 0,
+            output: String::from("a.o"),
+            command_hash: ninja_command_hash("cc -O2 a.o"),
+        });
+        let mut db = BuildDb::new();
+        db.import_ninja_logs(&log, None);
+
+        let clean = plan_dir(&dir, manifest, &db).expect("plan clean");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        let changed = manifest.replace("-O2", "-O3");
+        let dirty = plan_dir(&dir, &changed, &db).expect("plan dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
+        assert!(dirty.explanations[0]
+            .reason
+            .contains("command line changed"));
 
         let _ = fs::remove_dir_all(&dir);
     }

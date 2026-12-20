@@ -146,6 +146,7 @@ fn generate_synthetic_manifest(
 
     if materialize_files {
         let mut deps_log = jonin_state::NinjaDepsLog::new();
+        let mut build_log = jonin_state::NinjaLog::new();
         thread::sleep(Duration::from_millis(25));
         for i in 0..edge_count {
             let s = i / per_sub;
@@ -158,10 +159,43 @@ fn generate_synthetic_manifest(
             let src_rel = format!("src/m{s:02}/unit_{i:06}.cpp");
             let hdr_rel = format!("src/m{s:02}/hdr_{hdr_idx:04}.h");
             deps_log.record_deps(&out_rel, mtime, &[&src_rel, &hdr_rel]);
+            let cmd = if i % 8 == 0 {
+                format!(
+                    "clang-cl -O2 -Wall -Wextra -Isrc/include -Igen/include -DMODULE_{s} -DUNIT_{i} -c {src_rel} -o {out_rel}"
+                )
+            } else {
+                format!(
+                    "clang-cl -O2 -Wall -Wextra -Isrc/include -Igen/include -c {src_rel} -o {out_rel}"
+                )
+            };
+            build_log.record(jonin_state::NinjaLogEntry {
+                start_ms: 0,
+                end_ms: 50,
+                mtime,
+                output: out_rel,
+                command_hash: jonin_state::ninja_command_hash(&cmd),
+            });
         }
         deps_log.write_file(&dir.join(".ninja_deps"))?;
         thread::sleep(Duration::from_millis(25));
-        fs::write(dir.join("dist/libxul.dll"), b"dll")?;
+        let dll_full = dir.join("dist/libxul.dll");
+        fs::write(&dll_full, b"dll")?;
+        let dll_mtime =
+            jonin_state::unix_nanos_to_ninja_mtime(jonin_fs::stat_path(&dll_full)?.mtime_nanos);
+        let mut link_cmd = String::from("lld-link");
+        for i in 0..edge_count {
+            let s = i / per_sub;
+            link_cmd.push_str(&format!(" obj/m{s:02}/unit_{i:06}.o"));
+        }
+        link_cmd.push_str(" /out:dist/libxul.dll");
+        build_log.record(jonin_state::NinjaLogEntry {
+            start_ms: 50,
+            end_ms: 500,
+            mtime: dll_mtime,
+            output: String::from("dist/libxul.dll"),
+            command_hash: jonin_state::ninja_command_hash(&link_cmd),
+        });
+        build_log.write_all_v7(&dir.join(".ninja_log"))?;
     }
 
     write!(root, "build dist/libxul.dll: link")?;
@@ -302,13 +336,18 @@ fn run_null_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
     let _ = fs::remove_file(&snap_path);
     let _ = fs::remove_file(work_dir.join(".jonin_db"));
 
-    let (_, ninja_out, _) = run_timed(ninja, work_dir, &["-n"])?;
-    let (_, jonin_out, _) = run_timed(jonin, work_dir, &["-n", "--watchman=off"])?;
+    let (_, ninja_out, ninja_err) = run_timed(ninja, work_dir, &["-n", "-d", "explain"])?;
+    let (_, jonin_out, jonin_err) =
+        run_timed(jonin, work_dir, &["-n", "--watchman=off", "-d", "explain"])?;
     let ninja_text = String::from_utf8_lossy(&ninja_out);
     let jonin_text = String::from_utf8_lossy(&jonin_out);
     if !ninja_text.contains("no work to do") || !jonin_text.contains("no work to do") {
+        let ne = String::from_utf8_lossy(&ninja_err);
+        let je = String::from_utf8_lossy(&jonin_err);
         return Err(io::Error::other(format!(
-            "null build not clean: ninja='{ninja_text}', jonin='{jonin_text}'"
+            "null build not clean:\n  ninja stderr: {}\n  jonin stderr: {}",
+            ne.lines().take(5).collect::<Vec<_>>().join(" | "),
+            je.lines().take(5).collect::<Vec<_>>().join(" | "),
         )));
     }
 

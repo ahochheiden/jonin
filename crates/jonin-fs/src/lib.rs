@@ -1,12 +1,18 @@
+pub mod hashfs;
+pub mod stat;
+pub mod watchman;
+
 use std::io;
 
 use jonin_graph::NodeId;
 
-/// Content digest (blake3 locally, sha256 when REAPI is enabled).
+pub use hashfs::{from_cached, manifests_fresh, to_cached, HashFs, SyncReport};
+pub use stat::{digest_path, stat_batch, stat_path};
+pub use watchman::{query_watchman, WatchmanDelta, WatchmanMode};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest(pub [u8; 32]);
 
-/// Cached filesystem metadata and optional content digest for a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FileState {
     pub exists: bool,
@@ -15,7 +21,6 @@ pub struct FileState {
     pub digest: Option<Digest>,
 }
 
-/// Abstract filesystem/HashFS seam used by dirty checking, caching, and future REAPI.
 pub trait FsView {
     fn stat(&mut self, node: NodeId, path: &str) -> io::Result<FileState>;
     fn digest(&mut self, node: NodeId, path: &str) -> io::Result<Option<Digest>>;

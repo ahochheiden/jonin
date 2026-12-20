@@ -10,4 +10,9 @@ description = "HashFS and Watchman-backed filesystem view for jonin"
 workspace = true
 
 [dependencies]
+blake3 = { workspace = true }
+hashbrown = { workspace = true }
 jonin-graph = { workspace = true }
+jonin-state = { workspace = true }
+rayon = { workspace = true }
+watchman-rs-client = { workspace = true }

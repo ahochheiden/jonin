@@ -23,6 +23,8 @@ blake3 = "1"
 clap = { version = "4", features = ["derive", "env", "color"] }
 hashbrown = "0.16"
 memchr = "2"
+rayon = "1"
+watchman-rs-client = { path = "../watchman-rs/crates/watchman-rs-client" }
 jonin-graph = { path = "crates/jonin-graph" }
 jonin-parse = { path = "crates/jonin-parse" }
 jonin-fs = { path = "crates/jonin-fs" }

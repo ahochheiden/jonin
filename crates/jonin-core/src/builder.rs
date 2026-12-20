@@ -1,0 +1,1055 @@
+use std::collections::HashMap;
+use std::env;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
+use jonin_fs::{stat_path, to_cached, HashFs, SyncReport, WatchmanMode};
+use jonin_graph::{canonicalize_path, edge_flags, EdgeId, Graph, PoolId};
+use jonin_sched::{
+    compute_critical_path_weights, connect_from_auth, create_local_client_from_pool,
+    parse_makeflags, JobSlot, JobserverAuth, JobserverClient, JobserverPool, ReadyScheduler,
+};
+use jonin_state::{
+    compute_build_hash, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb, BuildRecord,
+    LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
+};
+
+use crate::interrupt::interrupted;
+use crate::plan::{
+    compute_plan, digested_outputs, expand_hash_command, phony_alias_inputs, BuildPlan, PlanError,
+};
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub base_dir: PathBuf,
+    pub manifest: PathBuf,
+    pub targets: Vec<String>,
+    pub jobs: Option<usize>,
+    pub keep_going: usize,
+    pub dry_run: bool,
+    pub verbose: bool,
+    pub quiet: bool,
+    pub print_no_work: bool,
+    pub explain: bool,
+    pub keep_depfile: bool,
+    pub keep_rsp: bool,
+    pub jobserver_pool: bool,
+    pub seed_edge_weights: Option<PathBuf>,
+    pub watchman: WatchmanMode,
+    pub use_digests: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            base_dir: PathBuf::from("."),
+            manifest: PathBuf::from("build.ninja"),
+            targets: Vec::new(),
+            jobs: None,
+            keep_going: 1,
+            dry_run: false,
+            verbose: false,
+            quiet: false,
+            print_no_work: true,
+            explain: false,
+            keep_depfile: false,
+            keep_rsp: false,
+            jobserver_pool: false,
+            seed_edge_weights: None,
+            watchman: WatchmanMode::Auto,
+            use_digests: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BuildSummary {
+    pub plan: BuildPlan,
+    pub sync_report: SyncReport,
+    pub edges_run: usize,
+    pub failures: usize,
+    pub exit_code: i32,
+    pub db_dirty: bool,
+    pub sync_elapsed: Duration,
+    pub plan_elapsed: Duration,
+    pub build_elapsed: Duration,
+}
+
+#[derive(Debug)]
+pub enum BuildError {
+    Watchman(String),
+    Plan(PlanError),
+    Exec(String),
+    SeedWeights(String),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Watchman(msg) => write!(f, "watchman sync failed: {msg}"),
+            Self::Plan(err) => write!(f, "{err}"),
+            Self::Exec(msg) => write!(f, "{msg}"),
+            Self::SeedWeights(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+pub fn guess_parallelism() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    match cpus {
+        0 | 1 => 2,
+        2 => 3,
+        n => n + 2,
+    }
+}
+
+pub fn run_build(
+    graph: &mut Graph,
+    db: &mut BuildDb,
+    opts: &RunOptions,
+) -> Result<BuildSummary, BuildError> {
+    let mut exec = LocalExecutor::new();
+    run_build_with_executor(graph, db, opts, &mut exec)
+}
+
+pub fn run_build_with_executor<E: Executor>(
+    graph: &mut Graph,
+    db: &mut BuildDb,
+    opts: &RunOptions,
+    executor: &mut E,
+) -> Result<BuildSummary, BuildError> {
+    let sync_start = Instant::now();
+    let mut hfs = HashFs::new(opts.base_dir.clone(), graph.node_count(), opts.use_digests);
+    let sync_report = hfs
+        .sync(graph, db, opts.watchman)
+        .map_err(|err| BuildError::Watchman(err.to_string()))?;
+    let sync_elapsed = sync_start.elapsed();
+
+    let plan_start = Instant::now();
+    let plan =
+        compute_plan(graph, &hfs, db, &opts.targets, opts.explain).map_err(BuildError::Plan)?;
+    let plan_elapsed = plan_start.elapsed();
+
+    if opts.explain {
+        for item in &plan.explanations {
+            eprintln!("jonin explain: {}", item.reason);
+        }
+    }
+
+    let should_checkpoint_clock = sync_report.pre_build_clock.is_some()
+        && (db.watchman_clock.is_none()
+            || sync_report.stat_count > 0
+            || sync_report.watchman_changed_count > 64);
+    let mut db_dirty = should_checkpoint_clock || !db.has_file_states();
+    if db_dirty {
+        hfs.export_to_db(graph, db, &sync_report);
+    }
+
+    if plan.dirty_edges.is_empty() {
+        if !opts.quiet && opts.print_no_work {
+            println!("ninja: no work to do.");
+        }
+        return Ok(BuildSummary {
+            plan,
+            sync_report,
+            edges_run: 0,
+            failures: 0,
+            exit_code: 0,
+            db_dirty,
+            sync_elapsed,
+            plan_elapsed,
+            build_elapsed: Duration::ZERO,
+        });
+    }
+
+    let seed_log = load_seed_weights(graph, opts)?;
+    compute_critical_path_weights(graph, &plan.wanted_edges, |g, edge| {
+        edge_prev_elapsed_ms(g, db, seed_log.as_ref(), edge)
+    });
+
+    if opts.dry_run {
+        let mut cmd = String::new();
+        let total = plan.dirty_edges.len();
+        for (i, &edge) in plan.dirty_edges.iter().enumerate() {
+            if !opts.quiet {
+                format_status_line(graph, edge, opts.verbose, &mut cmd);
+                println!("[{}/{total}] {cmd}", i + 1);
+            }
+        }
+        return Ok(BuildSummary {
+            plan,
+            sync_report,
+            edges_run: 0,
+            failures: 0,
+            exit_code: 0,
+            db_dirty,
+            sync_elapsed,
+            plan_elapsed,
+            build_elapsed: Duration::ZERO,
+        });
+    }
+
+    let build_start = Instant::now();
+    let explicit_jobs = opts.jobs.is_some();
+    let parallelism = match opts.jobs {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => guess_parallelism(),
+    };
+    let enable_pool =
+        opts.jobserver_pool || graph.lookup_top_level_var("enable_jobserver_pool") == Some("1");
+
+    let (pool, mut jobserver_client, child_env) = setup_jobserver(
+        parallelism,
+        explicit_jobs,
+        enable_pool,
+        opts.verbose,
+        opts.quiet,
+    );
+
+    let mut sched = ReadyScheduler::from_dirty_edges(graph, &plan.dirty_edges);
+    let total = plan.dirty_edges.len();
+    let max_failures = if opts.keep_going == 0 {
+        usize::MAX
+    } else {
+        opts.keep_going
+    };
+
+    let mut in_flight_slots: HashMap<EdgeId, Option<JobSlot>> = HashMap::new();
+    let mut in_flight_cmds: HashMap<EdgeId, String> = HashMap::new();
+    let mut edges_run = 0usize;
+    let mut failures = 0usize;
+    let mut exit_code = 0i32;
+
+    let mut ninja_log_updates: Vec<NinjaLogEntry> = Vec::new();
+    let mut deps_updates: Vec<(String, i64, Vec<String>)> = Vec::new();
+
+    while sched.remaining() > 0 && !interrupted() {
+        while failures < max_failures && sched.has_ready() {
+            let slot = if let Some(client) = jobserver_client.as_mut() {
+                let Some(s) = client.try_acquire() else {
+                    break;
+                };
+                Some(s)
+            } else {
+                if sched.active_count() >= parallelism {
+                    break;
+                }
+                None
+            };
+
+            let Some(edge) = sched.pop_next() else {
+                if let (Some(client), Some(s)) = (jobserver_client.as_mut(), slot) {
+                    client.release(s);
+                }
+                break;
+            };
+
+            let spec = build_action_spec(graph, edge, opts, &child_env);
+            in_flight_cmds.insert(edge, spec.command.clone());
+            in_flight_slots.insert(edge, slot);
+
+            if let Err(err) = executor.submit(spec) {
+                if let (Some(client), Some(s)) = (
+                    jobserver_client.as_mut(),
+                    in_flight_slots.remove(&edge).flatten(),
+                ) {
+                    client.release(s);
+                }
+                in_flight_cmds.remove(&edge);
+                sched.mark_failed(graph, edge);
+                failures += 1;
+                exit_code = 1;
+                eprintln!("jonin: error: submit failed: {err}");
+            }
+        }
+
+        if sched.active_count() == 0 {
+            if failures >= max_failures {
+                break;
+            }
+            if jobserver_client.is_some() && sched.has_ready() {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            break;
+        }
+
+        let poll_timeout =
+            if jobserver_client.is_some() && sched.has_ready() && failures < max_failures {
+                Some(Duration::from_millis(10))
+            } else {
+                None
+            };
+        let completed = executor
+            .poll_completed(poll_timeout)
+            .map_err(|err| BuildError::Exec(err.to_string()))?;
+
+        for res in completed {
+            let edge = res.edge;
+            if interrupted() {
+                in_flight_slots.remove(&edge);
+                continue;
+            }
+            if let (Some(client), Some(s)) = (
+                jobserver_client.as_mut(),
+                in_flight_slots.remove(&edge).flatten(),
+            ) {
+                client.release(s);
+            }
+            let cmd = in_flight_cmds.remove(&edge).unwrap_or_default();
+            edges_run += 1;
+
+            if !opts.quiet {
+                let mut label = String::new();
+                format_status_line(graph, edge, opts.verbose, &mut label);
+                println!("[{edges_run}/{total}] {label}");
+            }
+
+            if !res.output.is_empty() {
+                let text = String::from_utf8_lossy(&res.output);
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
+
+            if res.exit_code != 0 {
+                sched.mark_failed(graph, edge);
+                failures += 1;
+                exit_code = res.exit_code;
+                if let Some(&primary) = graph.edge_all_outputs(edge).first() {
+                    db.remove_record(graph.node_path(primary));
+                    db_dirty = true;
+                }
+                let outs: Vec<&str> = graph
+                    .edge_all_outputs(edge)
+                    .iter()
+                    .map(|&n| graph.node_path(n))
+                    .collect();
+                eprintln!("FAILED: [code={}] {}", res.exit_code, outs.join(" "));
+                eprintln!("{cmd}");
+                continue;
+            }
+
+            db_dirty = true;
+            let ei = edge.0 as usize;
+            let outputs = graph.edge_all_outputs(edge);
+            let explicit_and_implicit =
+                (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+            let non_order_inputs = &graph.edge_all_inputs(edge)[..explicit_and_implicit];
+
+            let mut canonical_deps = Vec::with_capacity(res.discovered_deps.len());
+            for dep in &res.discovered_deps {
+                let canon = canonicalize_path(dep, graph.path_style).into_owned();
+                let _ = hfs.stat_extra(&canon);
+                canonical_deps.push(canon);
+            }
+
+            let mut hash_cmd = String::new();
+            expand_hash_command(graph, edge, &mut hash_cmd);
+            let end_ms = build_start.elapsed().as_millis() as u32;
+            let dur_ms = res.duration.as_millis() as u32;
+            let start_ms = end_ms.saturating_sub(dur_ms);
+            let cmd_hash = ninja_command_hash(&hash_cmd);
+
+            let mut primary_out_mtime = 0i64;
+            for (idx, &(nid, raw_st)) in res.output_states.iter().enumerate() {
+                let out_path = graph.node_path(nid);
+                let st = hfs.update_node_state(nid, out_path, raw_st);
+                if idx == 0 {
+                    primary_out_mtime = st.mtime_nanos;
+                }
+                db.set_file_state(out_path, to_cached(st));
+                let ninja_mtime = unix_nanos_to_ninja_mtime(st.mtime_nanos);
+                ninja_log_updates.push(NinjaLogEntry {
+                    start_ms,
+                    end_ms,
+                    mtime: ninja_mtime,
+                    output: out_path.to_owned(),
+                    command_hash: cmd_hash,
+                });
+            }
+
+            let alias_inputs = phony_alias_inputs(graph, &hfs, non_order_inputs);
+            let build_hash = compute_build_hash(
+                &hash_cmd,
+                outputs.iter().map(|&n| graph.node_path(n)),
+                non_order_inputs
+                    .iter()
+                    .chain(&alias_inputs)
+                    .chain(digested_outputs(&hfs, outputs))
+                    .map(|&n| {
+                        let st = hfs.node_state(n).unwrap_or_default();
+                        (graph.node_path(n), to_cached(st))
+                    }),
+                canonical_deps.iter().map(|dep| {
+                    let st = hfs.path_state(graph, dep).unwrap_or_default();
+                    (dep.as_str(), to_cached(st))
+                }),
+            );
+
+            if let Some(&primary_node) = outputs.first() {
+                let primary_out = graph.node_path(primary_node).to_owned();
+                if graph.edge_flags[ei] & edge_flags::HAS_DEPS != 0 {
+                    deps_updates.push((
+                        primary_out.clone(),
+                        unix_nanos_to_ninja_mtime(primary_out_mtime),
+                        canonical_deps.clone(),
+                    ));
+                }
+                db.insert_record_with_deps(
+                    &primary_out,
+                    BuildRecord {
+                        hash: build_hash,
+                        command_hash: cmd_hash,
+                        output_mtime_nanos: primary_out_mtime,
+                        discovered_deps: Vec::new(),
+                        duration_ms: dur_ms,
+                        peak_rss_bytes: res.peak_rss_bytes,
+                    },
+                    &canonical_deps,
+                );
+            }
+
+            sched.mark_finished(graph, edge);
+        }
+    }
+
+    drop(jobserver_client);
+    drop(pool);
+
+    let was_interrupted = interrupted();
+    if was_interrupted {
+        for _ in 0..50 {
+            if in_flight_slots.is_empty() {
+                break;
+            }
+            let finished = executor
+                .poll_completed(Some(Duration::from_millis(100)))
+                .unwrap_or_default();
+            for res in finished {
+                in_flight_slots.remove(&res.edge);
+            }
+        }
+        for &edge in in_flight_cmds.keys() {
+            remove_interrupted_outputs(graph, &hfs, &opts.base_dir, edge);
+        }
+        exit_code = 130;
+    }
+    let stuck = exit_code == 0 && sched.remaining() > 0;
+    if stuck {
+        eprintln!("jonin: error: stuck [this is a bug]");
+        exit_code = 1;
+    }
+    if exit_code != 0 && !stuck {
+        let why = if was_interrupted {
+            "interrupted by user"
+        } else if failures < max_failures {
+            "cannot make progress due to previous errors"
+        } else if max_failures > 1 {
+            "subcommands failed"
+        } else {
+            "subcommand failed"
+        };
+        println!("ninja: build stopped: {why}.");
+    }
+
+    if !ninja_log_updates.is_empty() {
+        let log_path = opts.base_dir.join(".ninja_log");
+        let _ = NinjaLog::append_entries_v7(&log_path, &ninja_log_updates);
+    }
+
+    if !deps_updates.is_empty() {
+        let deps_path = opts.base_dir.join(".ninja_deps");
+        let _ = NinjaDepsLog::append_updates(&deps_path, &deps_updates);
+    }
+
+    if db_dirty {
+        hfs.export_to_db(graph, db, &sync_report);
+    }
+
+    Ok(BuildSummary {
+        plan,
+        sync_report,
+        edges_run,
+        failures,
+        exit_code,
+        db_dirty,
+        sync_elapsed,
+        plan_elapsed,
+        build_elapsed: build_start.elapsed(),
+    })
+}
+
+/// Remove what an interrupted command may have half written: every output it changed, and
+/// every output plus the depfile when the edge has one.
+fn remove_interrupted_outputs(graph: &Graph, hfs: &HashFs, base_dir: &Path, edge: EdgeId) {
+    let mut depfile = String::new();
+    let has_depfile = graph.expand_edge_var(edge, "depfile", &mut depfile) && !depfile.is_empty();
+    for &out in graph.edge_all_outputs(edge) {
+        let path = base_dir.join(graph.node_path(out));
+        let before = hfs.node_state(out).unwrap_or_default();
+        let changed = jonin_fs::stat_path(&path).is_ok_and(|now| {
+            now.exists && (!before.exists || now.mtime_nanos != before.mtime_nanos)
+        });
+        if has_depfile || changed {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if has_depfile {
+        let _ = std::fs::remove_file(base_dir.join(&depfile));
+    }
+}
+
+fn setup_jobserver(
+    parallelism: usize,
+    explicit_jobs: bool,
+    enable_pool: bool,
+    verbose: bool,
+    quiet: bool,
+) -> (
+    Option<JobserverPool>,
+    Option<JobserverClient>,
+    Vec<(String, String)>,
+) {
+    let external_flags = env::var("MAKEFLAGS").ok();
+    let external_auth = external_flags.as_deref().and_then(parse_makeflags);
+
+    if let Some(ref auth) = external_auth {
+        if *auth != JobserverAuth::Disabled {
+            if explicit_jobs && !enable_pool {
+                return (None, None, Vec::new());
+            }
+            match connect_from_auth(auth) {
+                Ok(Some(client)) => {
+                    if !quiet && verbose {
+                        eprintln!(
+                            "jonin: jobserver mode detected: {}",
+                            external_flags.as_deref().unwrap_or("")
+                        );
+                    }
+                    return (None, Some(client), Vec::new());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if !quiet {
+                        eprintln!("jonin: warning: ignoring jobserver: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    if enable_pool && parallelism > 1 && parallelism < usize::MAX {
+        match JobserverPool::create(parallelism) {
+            Ok(pool) => {
+                let makeflags = pool.makeflags_value();
+                if verbose && !quiet {
+                    eprintln!("jonin: creating jobserver pool for {parallelism} parallel jobs");
+                }
+                let client = create_local_client_from_pool(&pool).ok();
+                return (
+                    Some(pool),
+                    client,
+                    vec![(String::from("MAKEFLAGS"), makeflags)],
+                );
+            }
+            Err(err) => {
+                if !quiet {
+                    eprintln!("jonin: warning: jobserver pool creation failed: {err}");
+                }
+            }
+        }
+    }
+
+    (None, None, Vec::new())
+}
+
+fn load_seed_weights(graph: &Graph, opts: &RunOptions) -> Result<Option<NinjaLog>, BuildError> {
+    let path_buf = opts.seed_edge_weights.clone().or_else(|| {
+        graph
+            .lookup_top_level_var("seed_edge_weights")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = path_buf else {
+        return Ok(None);
+    };
+    let full = if path.is_absolute() {
+        path
+    } else {
+        opts.base_dir.join(path)
+    };
+    match NinjaLog::load(&full, false) {
+        Ok((log, LogLoadStatus::Loaded)) => Ok(Some(log)),
+        Ok((_, LogLoadStatus::NotFound)) => {
+            if !opts.quiet {
+                eprintln!(
+                    "jonin: warning: seed edge weights file not found: {}",
+                    full.display()
+                );
+            }
+            Ok(None)
+        }
+        Ok((_, LogLoadStatus::UnsupportedVersion(v))) => {
+            if !opts.quiet {
+                eprintln!(
+                    "jonin: warning: ignoring seed edge weights {} (unsupported version {v})",
+                    full.display()
+                );
+            }
+            Ok(None)
+        }
+        Err(err) => Err(BuildError::SeedWeights(format!(
+            "loading seed edge weights {}: {err}",
+            full.display()
+        ))),
+    }
+}
+
+fn edge_prev_elapsed_ms(graph: &Graph, db: &BuildDb, seed: Option<&NinjaLog>, edge: EdgeId) -> i64 {
+    for &out_node in graph.edge_all_outputs(edge) {
+        let path = graph.node_path(out_node);
+        if let Some(rec) = db.get_record(path) {
+            if rec.duration_ms > 0 {
+                return i64::from(rec.duration_ms);
+            }
+        }
+        if let Some(entry) = seed.and_then(|s| s.lookup(path)) {
+            return i64::from(entry.elapsed_ms());
+        }
+    }
+    -1
+}
+
+fn format_status_line(graph: &Graph, edge: EdgeId, verbose: bool, out: &mut String) {
+    if verbose {
+        graph.expand_edge_var(edge, "command", out);
+        return;
+    }
+    if !graph.expand_edge_var(edge, "description", out) || out.is_empty() {
+        graph.expand_edge_var(edge, "command", out);
+    }
+}
+
+fn build_action_spec(
+    graph: &Graph,
+    edge: EdgeId,
+    opts: &RunOptions,
+    env_overrides: &[(String, String)],
+) -> ActionSpec {
+    let mut command = String::new();
+    graph.expand_edge_var(edge, "command", &mut command);
+
+    let mut rsp_path = String::new();
+    let rspfile = if graph.expand_edge_var(edge, "rspfile", &mut rsp_path) && !rsp_path.is_empty() {
+        let mut content = String::new();
+        graph.expand_edge_var(edge, "rspfile_content", &mut content);
+        Some((rsp_path, content))
+    } else {
+        None
+    };
+
+    let mut deps_kind = String::new();
+    let mut depfile = String::new();
+    let dep_mode = if graph.expand_edge_var(edge, "deps", &mut deps_kind) && deps_kind == "msvc" {
+        let mut prefix = String::new();
+        let opt_prefix =
+            if graph.expand_edge_var(edge, "msvc_deps_prefix", &mut prefix) && !prefix.is_empty() {
+                Some(prefix)
+            } else {
+                None
+            };
+        DepMode::Msvc { prefix: opt_prefix }
+    } else if graph.expand_edge_var(edge, "depfile", &mut depfile) && !depfile.is_empty() {
+        DepMode::Gcc {
+            depfile,
+            keep_depfile: opts.keep_depfile,
+        }
+    } else {
+        DepMode::None
+    };
+
+    let outputs = graph
+        .edge_all_outputs(edge)
+        .iter()
+        .map(|&nid| (nid, graph.node_path(nid).to_owned()))
+        .collect();
+
+    let ei = edge.0 as usize;
+    let pool = graph.edge_pool[ei];
+    let is_console = pool == PoolId::CONSOLE || (graph.edge_flags[ei] & edge_flags::CONSOLE != 0);
+    let restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
+
+    ActionSpec {
+        edge,
+        command,
+        working_dir: opts.base_dir.clone(),
+        pool,
+        is_console,
+        outputs,
+        rspfile,
+        keep_rsp: opts.keep_rsp,
+        dep_mode,
+        restat,
+        env_overrides: env_overrides.to_vec(),
+    }
+}
+
+pub fn check_manifest_needs_rebuild(
+    graph: &Graph,
+    base_dir: &Path,
+    manifest: &Path,
+) -> Option<String> {
+    let rel = manifest.to_str()?;
+    let node = graph.find_node(rel)?;
+    let _edge = graph.node_in_edge(node)?;
+    let full = if manifest.is_absolute() {
+        manifest.to_path_buf()
+    } else {
+        base_dir.join(manifest)
+    };
+    let st = stat_path(&full).ok()?;
+    if !st.exists {
+        return Some(rel.to_owned());
+    }
+    Some(rel.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::thread;
+
+    use jonin_parse::parse_str;
+
+    use super::*;
+
+    #[test]
+    fn end_to_end_clean_null_and_incremental_build() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-build-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+        fs::write(dir.join("b.txt"), b"v1").expect("write b.txt");
+
+        let copy_cmd = if cfg!(windows) {
+            "copy /y $in $out > nul"
+        } else {
+            "cp $in $out"
+        };
+        let concat_cmd = if cfg!(windows) {
+            "copy /y /b a.mid+b.mid $out > nul"
+        } else {
+            "cat $in > $out"
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nrule merge\n  command = {concat_cmd}\nbuild a.mid: cp a.txt\nbuild b.mid: cp b.txt\nbuild final.out: merge a.mid b.mid\ndefault final.out\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            jobserver_pool: true,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("clean build");
+        assert_eq!(r1.failures, 0);
+        assert_eq!(r1.edges_run, 3);
+        assert_eq!(
+            fs::read(dir.join("final.out")).expect("read final"),
+            b"v1v1"
+        );
+
+        // Null build should run 0 edges.
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("null build");
+        assert_eq!(r2.failures, 0);
+        assert_eq!(r2.edges_run, 0);
+
+        // Edit only a.txt -> should rebuild a.mid and final.out (2 edges), not b.mid.
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.txt"), b"v2").expect("edit a.txt");
+        let r3 = run_build(&mut graph, &mut db, &opts).expect("incremental build");
+        assert_eq!(r3.failures, 0);
+        assert_eq!(r3.edges_run, 2);
+        assert_eq!(
+            fs::read(dir.join("final.out")).expect("read final 2"),
+            b"v2v1"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_respects_keep_going_on_failure() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let fail_cmd = if cfg!(windows) { "exit /b 3" } else { "exit 3" };
+        let manifest = format!(
+            "rule fail\n  command = {fail_cmd}\nbuild f1: fail\nbuild f2: fail\ndefault f1 f2\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            keep_going: 0,
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let summary = run_build(&mut graph, &mut db, &opts).expect("run build");
+        assert_eq!(summary.failures, 2);
+        assert_eq!(summary.edges_run, 2);
+        assert_eq!(summary.exit_code, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_reruns_an_edge_that_failed_after_writing_its_output() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let cmd = if cfg!(windows) {
+            "cmd /c \"echo x> $out & if exist fail.flag exit /b 1\""
+        } else {
+            "echo x > $out; test ! -e fail.flag"
+        };
+        let manifest =
+            format!("rule gen\n  command = {cmd}\nbuild out.txt: gen\ndefault out.txt\n");
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+        let mut db = BuildDb::new();
+        let build = |db: &mut BuildDb| {
+            let mut graph = parse_str(&manifest).expect("parse");
+            let summary = run_build(&mut graph, db, &opts).expect("run build");
+            (summary.edges_run, summary.failures)
+        };
+
+        assert_eq!(build(&mut db), (1, 0));
+        fs::remove_file(dir.join("out.txt")).expect("remove out.txt");
+        fs::write(dir.join("fail.flag"), b"").expect("write fail.flag");
+        assert_eq!(build(&mut db), (1, 1));
+        fs::remove_file(dir.join("fail.flag")).expect("remove fail.flag");
+        assert_eq!(build(&mut db), (1, 0));
+        assert_eq!(build(&mut db), (0, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_rebuilds_on_alias_input_and_rspfile_changes() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+
+        let copy_cmd = if cfg!(windows) {
+            "copy /y a.txt $out > nul"
+        } else {
+            "cp a.txt $out"
+        };
+        let manifest = |content: &str| {
+            format!(
+                "rule cp\n  command = {copy_cmd}\n  rspfile = $out.rsp\n  rspfile_content = {content}\nbuild alias: phony a.txt\nbuild out.txt: cp alias\ndefault out.txt\n"
+            )
+        };
+
+        let mut graph = parse_str(&manifest("one")).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let first = run_build(&mut graph, &mut db, &opts).expect("first build");
+        assert_eq!(first.edges_run, 1);
+        let null = run_build(&mut graph, &mut db, &opts).expect("null build");
+        assert_eq!(null.edges_run, 0);
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.txt"), b"v2").expect("edit a.txt");
+        let edited = run_build(&mut graph, &mut db, &opts).expect("build after input edit");
+        assert_eq!(edited.edges_run, 1);
+        assert_eq!(fs::read(dir.join("out.txt")).expect("read out"), b"v2");
+
+        let mut graph = parse_str(&manifest("two")).expect("parse two");
+        let changed = run_build(&mut graph, &mut db, &opts).expect("build after rspfile change");
+        assert_eq!(changed.edges_run, 1);
+        let null = run_build(&mut graph, &mut db, &opts).expect("null build two");
+        assert_eq!(null.edges_run, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_prunes_dependents_of_failed_edge() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let fail_cmd = if cfg!(windows) { "exit /b 1" } else { "exit 1" };
+        let ok_cmd = "echo ok > $out";
+        let manifest = format!(
+            "rule fail\n  command = {fail_cmd}\nrule ok\n  command = {ok_cmd}\nbuild a: fail\nbuild b: ok a\nbuild c: ok\ndefault b c\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            keep_going: 0,
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let summary = run_build(&mut graph, &mut db, &opts).expect("run build");
+        assert_eq!(summary.failures, 1);
+        assert_eq!(summary.edges_run, 2);
+        assert!(!dir.join("b").exists());
+        assert!(dir.join("c").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_digest_mode_skips_unchanged_content_touch() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("in.txt"), b"same-content").expect("write in.txt");
+
+        let copy_cmd = if cfg!(windows) {
+            "copy /y $in $out > nul"
+        } else {
+            "cp $in $out"
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nbuild mid.txt: cp in.txt\nbuild out.txt: cp mid.txt\ndefault out.txt\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            use_digests: true,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("first build");
+        assert_eq!(r1.failures, 0);
+        assert_eq!(r1.edges_run, 2);
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("in.txt"), b"same-content").expect("rewrite same bytes");
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("digest cutoff build");
+        assert_eq!(r2.failures, 0);
+        assert_eq!(r2.edges_run, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_digest_mode_rebuilds_changed_output() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-digest-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("in.txt"), b"same-content").expect("write in.txt");
+
+        let copy_cmd = if cfg!(windows) {
+            "copy /y $in $out > nul"
+        } else {
+            "cp $in $out"
+        };
+        let manifest = format!("rule cp\n  command = {copy_cmd}\nbuild out.txt: cp in.txt\n");
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            use_digests: true,
+            ..RunOptions::default()
+        };
+
+        let first = run_build(&mut graph, &mut db, &opts).expect("first build");
+        assert_eq!(first.edges_run, 1);
+        let null = run_build(&mut graph, &mut db, &opts).expect("null build");
+        assert_eq!(null.edges_run, 0);
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("out.txt"), b"same-content").expect("rewrite same bytes");
+        let touched = run_build(&mut graph, &mut db, &opts).expect("build after touch");
+        assert_eq!(touched.edges_run, 0);
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("out.txt"), b"other-content").expect("overwrite output");
+        let changed = run_build(&mut graph, &mut db, &opts).expect("build after overwrite");
+        assert_eq!(changed.edges_run, 1);
+        assert_eq!(
+            fs::read(dir.join("out.txt")).expect("read out"),
+            b"same-content"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_loads_seed_edge_weights_from_manifest_var() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let seed_log =
+            "# ninja log v8\n0\t90000\t1\theavy.out\tdeadbeef\n0\t50\t1\tlight.out\tdeadbeef\n";
+        fs::write(dir.join("seed.log"), seed_log).expect("write seed");
+
+        let manifest = "seed_edge_weights = seed.log\nenable_jobserver_pool = 1\nrule ok\n  command = echo ok > $out\nbuild light.out: ok\nbuild heavy.out: ok\ndefault light.out heavy.out\n";
+        let mut graph = parse_str(manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            dry_run: true,
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let summary = run_build(&mut graph, &mut db, &opts).expect("dry run with seed");
+        assert_eq!(summary.plan.dirty_edges.len(), 2);
+        assert_eq!(graph.edge_weight[0], 1);
+        assert_eq!(graph.edge_weight[1], 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

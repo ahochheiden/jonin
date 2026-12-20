@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 use jonin_graph::{EdgeId, Graph, PoolId};
 
@@ -151,6 +151,32 @@ impl ReadyScheduler {
         });
     }
 
+    /// Mark `edge` failed, release its pool slot, and prune transitive dirty dependents.
+    pub fn mark_failed(&mut self, graph: &Graph, edge: EdgeId) {
+        let pool_idx = graph.edge_pool[edge.0 as usize].0 as usize;
+        debug_assert!(self.pool_active[pool_idx] > 0);
+        self.pool_active[pool_idx] -= 1;
+        self.total_active -= 1;
+        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
+        self.is_dirty[edge.0 as usize] = false;
+
+        let mut prune_stack = vec![edge];
+        while let Some(cur) = prune_stack.pop() {
+            let mut next = Vec::new();
+            visit_direct_dirty_dependents(graph, cur, &self.is_dirty, &mut |dep_edge| {
+                next.push(dep_edge);
+            });
+            for dep in next {
+                let di = dep.0 as usize;
+                if self.is_dirty[di] {
+                    self.is_dirty[di] = false;
+                    self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
+                    prune_stack.push(dep);
+                }
+            }
+        }
+    }
+
     pub fn pool_active(&self, pool: PoolId) -> u32 {
         self.pool_active[pool.0 as usize]
     }
@@ -163,6 +189,7 @@ fn visit_direct_dirty_producers(
     cb: &mut impl FnMut(EdgeId),
 ) {
     let mut stack = Vec::new();
+    let mut seen = HashSet::new();
     for &n in graph
         .edge_all_inputs(edge)
         .iter()
@@ -173,6 +200,9 @@ fn visit_direct_dirty_producers(
         }
     }
     while let Some(prod) = stack.pop() {
+        if !seen.insert(prod) {
+            continue;
+        }
         if graph.is_phony_edge(prod) {
             for &n in graph
                 .edge_all_inputs(prod)
@@ -196,10 +226,14 @@ fn visit_direct_dirty_dependents(
     cb: &mut impl FnMut(EdgeId),
 ) {
     let mut stack = Vec::new();
+    let mut seen = HashSet::new();
     for &out_node in graph.edge_all_outputs(edge) {
         stack.extend_from_slice(graph.node_out_edges(out_node));
     }
     while let Some(dep) = stack.pop() {
+        if !seen.insert(dep) {
+            continue;
+        }
         if graph.is_phony_edge(dep) {
             for &out_node in graph.edge_all_outputs(dep) {
                 stack.extend_from_slice(graph.node_out_edges(out_node));
@@ -261,6 +295,46 @@ mod tests {
         sched.mark_finished(&graph, EdgeId(2));
         assert_eq!(sched.remaining(), 0);
         assert_eq!(sched.active_count(), 0);
+    }
+
+    #[test]
+    fn scheduler_unblocks_dependent_once_through_shared_phony() {
+        let mut b = GraphBuilder::new(PathStyle::Posix);
+        let r = b
+            .add_rule(String::from("r"), BindingRange::EMPTY)
+            .expect("rule");
+        let o1 = b.intern_node("o1");
+        let o2 = b.intern_node("o2");
+        let alias = b.intern_node("alias");
+        let top = b.intern_node("top");
+        let mut add = |rule, inputs: &[_], outputs: &[_]| {
+            b.add_edge(EdgeSpec {
+                rule,
+                scope: ScopeId::ROOT,
+                pool: PoolId::DEFAULT,
+                flags: 0,
+                bindings: BindingRange::EMPTY,
+                explicit_inputs: inputs,
+                implicit_inputs: &[],
+                order_only_inputs: &[],
+                explicit_outputs: outputs,
+                implicit_outputs: &[],
+                validations: &[],
+            })
+            .expect("edge")
+        };
+        let generate = add(r, &[], &[o1, o2]);
+        add(RuleId::PHONY, &[o1, o2], &[alias]);
+        let consume = add(r, &[alias, o1], &[top]);
+        let graph = b.finish();
+
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[generate, consume]);
+        assert_eq!(sched.pop_next(), Some(generate));
+        assert_eq!(sched.pop_next(), None);
+        sched.mark_finished(&graph, generate);
+        assert_eq!(sched.pop_next(), Some(consume));
+        sched.mark_finished(&graph, consume);
+        assert_eq!(sched.remaining(), 0);
     }
 
     #[test]

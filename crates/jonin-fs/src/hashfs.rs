@@ -40,6 +40,16 @@ impl HashFs {
         self.node_states.get(id.0 as usize).copied().flatten()
     }
 
+    pub fn update_node_state(&mut self, id: NodeId, path: &str, mut st: FileState) -> FileState {
+        let idx = id.0 as usize;
+        if idx >= self.node_states.len() {
+            self.node_states.resize(idx + 1, None);
+        }
+        self.preserve_or_compute_digest(path, self.node_states[idx], &mut st);
+        self.node_states[idx] = Some(st);
+        st
+    }
+
     pub fn path_state(&self, graph: &Graph, path: &str) -> Option<FileState> {
         if let Some(id) = graph.find_node(path) {
             return self.node_state(id);

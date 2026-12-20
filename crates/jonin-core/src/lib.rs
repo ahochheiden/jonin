@@ -1,8 +1,12 @@
+pub mod builder;
+pub mod interrupt;
 pub mod plan;
 
-use std::path::PathBuf;
-
-pub use jonin_exec::{ActionResult, ActionSpec, Executor, TaskHandle};
+pub use builder::{
+    check_manifest_needs_rebuild, guess_parallelism, run_build, run_build_with_executor,
+    BuildError, BuildSummary, RunOptions,
+};
+pub use jonin_exec::{ActionResult, ActionSpec, DepMode, Executor, LocalExecutor, TaskHandle};
 pub use jonin_fs::{
     from_cached, manifests_fresh, stat_path, to_cached, Digest, FileState, FsView, HashFs,
     SyncReport, WatchmanDelta, WatchmanMode,
@@ -18,35 +22,11 @@ pub use jonin_sched::{
     JobserverError, JobserverPool, MemoryPressure, ReadyScheduler,
 };
 pub use jonin_state::{
-    compute_build_hash, hash_command, BuildDb, BuildHash, BuildRecord, CachedFileState, DbError,
-    DepsLogError, LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
+    compute_build_hash, hash_command, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb,
+    BuildHash, BuildRecord, CachedFileState, DbError, DbPathId, DepsLogError, LogLoadStatus,
+    NinjaDepsLog, NinjaLog, NinjaLogEntry,
 };
 pub use plan::{compute_plan, BuildPlan, DirtyReason, PlanError};
 
 /// Ninja compatible version reported by `--version`.
 pub const COMPAT_NINJA_VERSION: &str = "1.14.0";
-
-#[derive(Debug, Clone)]
-pub struct BuildOptions {
-    pub chdir: Option<PathBuf>,
-    pub manifest: PathBuf,
-    pub jobs: Option<usize>,
-    pub dry_run: bool,
-    pub keep_going: usize,
-    pub watchman: WatchmanMode,
-    pub use_digests: bool,
-}
-
-impl Default for BuildOptions {
-    fn default() -> Self {
-        Self {
-            chdir: None,
-            manifest: PathBuf::from("build.ninja"),
-            jobs: None,
-            dry_run: false,
-            keep_going: 1,
-            watchman: WatchmanMode::Auto,
-            use_digests: false,
-        }
-    }
-}

@@ -33,11 +33,12 @@ pub fn compute_critical_path_weights<F>(
     wanted_edges: &[EdgeId],
     mut prev_elapsed_ms: F,
 ) where
-    F: FnMut(EdgeId) -> i64,
+    F: FnMut(&Graph, EdgeId) -> i64,
 {
     for &edge in wanted_edges.iter().rev() {
         let ei = edge.0 as usize;
-        let self_weight = edge_weight_heuristic(graph.is_phony_edge(edge), prev_elapsed_ms(edge));
+        let self_weight =
+            edge_weight_heuristic(graph.is_phony_edge(edge), prev_elapsed_ms(graph, edge));
         let mut max_downstream = 0i64;
         for &out_node in graph.edge_all_outputs(edge) {
             for &dependent in graph.node_out_edges(out_node) {
@@ -157,7 +158,7 @@ mod tests {
 
         let mut graph = b.finish();
         let topo = [ea, eb, elink, ephony];
-        compute_critical_path_weights(&mut graph, &topo, |e| {
+        compute_critical_path_weights(&mut graph, &topo, |_, e| {
             if e == ea {
                 20_000
             } else if e == eb {

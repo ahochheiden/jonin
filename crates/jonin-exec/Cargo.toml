@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 jonin-fs = { workspace = true }
 jonin-graph = { workspace = true }
+jonin-state = { workspace = true }

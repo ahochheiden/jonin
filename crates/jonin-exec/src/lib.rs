@@ -1,25 +1,45 @@
+pub mod local;
+
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use jonin_fs::FileState;
 use jonin_graph::{EdgeId, NodeId, PoolId};
 
-/// Handle identifying an in-flight action inside an [`Executor`].
+pub use local::LocalExecutor;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TaskHandle(pub u64);
 
-/// Self-contained specification of a build action passed across the [`Executor`] boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DepMode {
+    #[default]
+    None,
+    Gcc {
+        depfile: String,
+        keep_depfile: bool,
+    },
+    Msvc {
+        prefix: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ActionSpec {
     pub edge: EdgeId,
     pub command: String,
+    pub working_dir: PathBuf,
     pub pool: PoolId,
-    pub inputs: Vec<NodeId>,
-    pub outputs: Vec<NodeId>,
+    pub is_console: bool,
+    pub outputs: Vec<(NodeId, String)>,
+    pub rspfile: Option<(String, String)>,
+    pub keep_rsp: bool,
+    pub dep_mode: DepMode,
     pub restat: bool,
+    pub env_overrides: Vec<(String, String)>,
 }
 
-/// Completed execution output returned by an [`Executor`].
 #[derive(Debug, Clone)]
 pub struct ActionResult {
     pub edge: EdgeId,
@@ -31,7 +51,6 @@ pub struct ActionResult {
     pub peak_rss_bytes: u64,
 }
 
-/// Synchronous execution seam (implemented locally today; wraps CAS or REAPI later).
 pub trait Executor {
     fn submit(&mut self, action: ActionSpec) -> io::Result<TaskHandle>;
     fn poll_completed(&mut self, timeout: Option<Duration>) -> io::Result<Vec<ActionResult>>;

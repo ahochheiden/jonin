@@ -285,6 +285,7 @@ version = "0.1.0"
 dependencies = [
  "jonin-fs",
  "jonin-graph",
+ "jonin-state",
 ]
 
 [[package]]

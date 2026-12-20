@@ -11,3 +11,5 @@ workspace = true
 
 [dependencies]
 clap = { workspace = true }
+jonin-fs = { workspace = true }
+jonin-state = { workspace = true }

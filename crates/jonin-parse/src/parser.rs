@@ -327,6 +327,7 @@ impl<'r, R: FileReader> ManifestParser<'r, R> {
         let mut edge_restat = false;
         let mut edge_generator = false;
         let mut edge_dyndep = false;
+        let mut edge_deps = false;
 
         while lex.peek_token(Token::Indent)? {
             let key = lex
@@ -344,6 +345,7 @@ impl<'r, R: FileReader> ManifestParser<'r, R> {
                 "restat" if !self.scratch.text.is_empty() => edge_restat = true,
                 "generator" if !self.scratch.text.is_empty() => edge_generator = true,
                 "dyndep" if !self.scratch.text.is_empty() => edge_dyndep = true,
+                "deps" if !self.scratch.text.is_empty() => edge_deps = true,
                 _ => {}
             }
         }
@@ -367,6 +369,9 @@ impl<'r, R: FileReader> ManifestParser<'r, R> {
         }
         if edge_dyndep || self.rule_has_nonempty_var(rule_range, "dyndep", scope) {
             flags |= edge_flags::HAS_DYNDEP;
+        }
+        if edge_deps || self.rule_has_nonempty_var(rule_range, "deps", scope) {
+            flags |= edge_flags::HAS_DEPS;
         }
 
         let spec = EdgeSpec {

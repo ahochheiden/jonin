@@ -282,6 +282,7 @@ fn edge_dirty_reason(
 
     let is_restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
     let is_generator = graph.edge_flags[ei] & edge_flags::GENERATOR != 0;
+    let requires_deps = graph.edge_flags[ei] & edge_flags::HAS_DEPS != 0;
     if let Some(rec) = db.get_record(primary_out) {
         if rec.hash != BuildHash(0) {
             expand_hash_command(graph, edge, cmd_scratch);
@@ -319,6 +320,14 @@ fn edge_dirty_reason(
             return Ok(None);
         }
 
+        if requires_deps && rec.discovered_deps.is_empty() && rec.output_mtime_nanos == 0 {
+            return Ok(Some(if explain {
+                format!("deps for {primary_out} are missing")
+            } else {
+                String::new()
+            }));
+        }
+
         for dep in db.record_deps(rec) {
             let st = fs.path_state(graph, dep).unwrap_or_default();
             if !st.exists {
@@ -332,6 +341,12 @@ fn edge_dirty_reason(
                 max_input_mtime = st.mtime_nanos;
             }
         }
+    } else if requires_deps {
+        return Ok(Some(if explain {
+            format!("deps for {primary_out} are missing")
+        } else {
+            String::new()
+        }));
     } else if !is_generator {
         return Ok(Some(if explain {
             format!("command line not found in log for {primary_out}")

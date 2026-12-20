@@ -10,5 +10,7 @@ pub use db::{
 pub use depfile::{
     parse_depfile, parse_msvc_show_includes, ParsedDepfile, DEFAULT_MSVC_DEPS_PREFIX,
 };
-pub use ninja_deps::{DepsLogError, DepsRecord, NinjaDepsLog};
+pub use ninja_deps::{
+    ninja_mtime_to_unix_nanos, unix_nanos_to_ninja_mtime, DepsLogError, DepsRecord, NinjaDepsLog,
+};
 pub use ninja_log::{LogLoadStatus, NinjaLog, NinjaLogEntry};

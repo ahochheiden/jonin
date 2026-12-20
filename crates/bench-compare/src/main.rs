@@ -145,11 +145,21 @@ fn generate_synthetic_manifest(
     }
 
     if materialize_files {
+        let mut deps_log = jonin_state::NinjaDepsLog::new();
         thread::sleep(Duration::from_millis(25));
         for i in 0..edge_count {
             let s = i / per_sub;
-            fs::write(dir.join(format!("obj/m{s:02}/unit_{i:06}.o")), b"obj")?;
+            let hdr_idx = i % 64;
+            let out_rel = format!("obj/m{s:02}/unit_{i:06}.o");
+            let out_full = dir.join(&out_rel);
+            fs::write(&out_full, b"obj")?;
+            let mtime =
+                jonin_state::unix_nanos_to_ninja_mtime(jonin_fs::stat_path(&out_full)?.mtime_nanos);
+            let src_rel = format!("src/m{s:02}/unit_{i:06}.cpp");
+            let hdr_rel = format!("src/m{s:02}/hdr_{hdr_idx:04}.h");
+            deps_log.record_deps(&out_rel, mtime, &[&src_rel, &hdr_rel]);
         }
+        deps_log.write_file(&dir.join(".ninja_deps"))?;
         thread::sleep(Duration::from_millis(25));
         fs::write(dir.join("dist/libxul.dll"), b"dll")?;
     }

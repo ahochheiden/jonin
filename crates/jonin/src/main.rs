@@ -190,11 +190,15 @@ fn load_or_migrate_db(base_dir: &Path, db_path: &Path) -> BuildDb {
     let mut db = BuildDb::new();
     let ninja_log_path = base_dir.join(".ninja_log");
     let ninja_deps_path = base_dir.join(".ninja_deps");
-    if let Ok((log, LogLoadStatus::Loaded)) = NinjaLog::load(&ninja_log_path, false) {
-        let deps = NinjaDepsLog::load_file(&ninja_deps_path)
-            .ok()
-            .flatten()
-            .and_then(Result::ok);
+    let log = NinjaLog::load(&ninja_log_path, false)
+        .ok()
+        .filter(|(_, status)| *status == LogLoadStatus::Loaded)
+        .map_or_default(|(l, _)| l);
+    let deps = NinjaDepsLog::load_file(&ninja_deps_path)
+        .ok()
+        .flatten()
+        .and_then(Result::ok);
+    if !log.entries.is_empty() || deps.is_some() {
         db.import_ninja_logs(&log, deps.as_ref());
     }
     db

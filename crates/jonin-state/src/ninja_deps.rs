@@ -34,6 +34,30 @@ impl fmt::Display for DepsLogError {
 
 impl std::error::Error for DepsLogError {}
 
+const WINDOWS_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
+const NINJA_WINDOWS_EPOCH_100NS: i64 = 126_227_704_000_000_000;
+const NINJA_UNIX_DELTA_100NS: i64 = NINJA_WINDOWS_EPOCH_100NS - WINDOWS_UNIX_EPOCH_100NS;
+
+/// Convert Unix epoch nanoseconds to stock Ninja's platform timestamp (Windows
+/// `FILETIME - 126227704000000000` in 100ns ticks on Windows, Unix nanoseconds on POSIX).
+pub fn unix_nanos_to_ninja_mtime(unix_nanos: i64) -> i64 {
+    if cfg!(windows) {
+        (unix_nanos / 100).saturating_sub(NINJA_UNIX_DELTA_100NS)
+    } else {
+        unix_nanos
+    }
+}
+
+pub fn ninja_mtime_to_unix_nanos(ninja_mtime: i64) -> i64 {
+    if cfg!(windows) {
+        ninja_mtime
+            .saturating_add(NINJA_UNIX_DELTA_100NS)
+            .saturating_mul(100)
+    } else {
+        ninja_mtime
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepsRecord {
     pub mtime: i64,

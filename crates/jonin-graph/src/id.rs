@@ -67,4 +67,5 @@ pub mod edge_flags {
     pub const CONSOLE: u8 = 1 << 4;
     pub const PHONY: u8 = 1 << 5;
     pub const HAS_DYNDEP: u8 = 1 << 6;
+    pub const HAS_DEPS: u8 = 1 << 7;
 }

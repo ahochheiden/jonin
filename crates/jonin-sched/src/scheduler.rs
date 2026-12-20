@@ -1,0 +1,292 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use jonin_graph::{EdgeId, Graph, PoolId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryPressure {
+    #[default]
+    Green,
+    Yellow,
+    Red,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Bucket {
+    Light,
+    #[default]
+    Medium,
+    Heavy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReadyEntry {
+    weight: i64,
+    order: Reverse<u32>,
+    edge: EdgeId,
+}
+
+/// Pool-aware critical path scheduler backed by per-pool max heaps.
+pub struct ReadyScheduler {
+    pub pressure: MemoryPressure,
+    pool_depths: Vec<u32>,
+    pool_active: Vec<u32>,
+    pool_ready: Vec<BinaryHeap<ReadyEntry>>,
+    in_degree: Vec<u32>,
+    is_dirty: Vec<bool>,
+    remaining_dirty: usize,
+    total_active: usize,
+}
+
+impl ReadyScheduler {
+    pub fn from_dirty_edges(graph: &Graph, dirty_edges: &[EdgeId]) -> Self {
+        let edge_count = graph.edge_count();
+        let pool_count = graph.pool_count();
+
+        let mut is_dirty = vec![false; edge_count];
+        for &e in dirty_edges {
+            is_dirty[e.0 as usize] = true;
+        }
+
+        let mut in_degree = vec![0u32; edge_count];
+        let mut pool_ready = vec![BinaryHeap::new(); pool_count];
+
+        for &edge in dirty_edges {
+            let mut deps = 0u32;
+            visit_direct_dirty_producers(graph, edge, &is_dirty, &mut |_| deps += 1);
+            in_degree[edge.0 as usize] = deps;
+            if deps == 0 {
+                let pool = graph.edge_pool[edge.0 as usize].0 as usize;
+                pool_ready[pool].push(ReadyEntry {
+                    weight: graph.edge_weight[edge.0 as usize],
+                    order: Reverse(edge.0),
+                    edge,
+                });
+            }
+        }
+
+        let pool_depths = graph.pools.iter().map(|p| p.depth).collect();
+        let pool_active = vec![0u32; pool_count];
+
+        Self {
+            pressure: MemoryPressure::Green,
+            pool_depths,
+            pool_active,
+            pool_ready,
+            in_degree,
+            is_dirty,
+            remaining_dirty: dirty_edges.len(),
+            total_active: 0,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining_dirty
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.total_active
+    }
+
+    pub fn has_ready(&self) -> bool {
+        if self.pressure == MemoryPressure::Red {
+            return false;
+        }
+        self.pool_ready.iter().enumerate().any(|(p, heap)| {
+            !heap.is_empty()
+                && (self.pool_depths[p] == 0 || self.pool_active[p] < self.pool_depths[p])
+        })
+    }
+
+    /// Pop the highest weighted ready edge whose pool has capacity.
+    pub fn pop_next(&mut self) -> Option<EdgeId> {
+        if self.pressure == MemoryPressure::Red {
+            return None;
+        }
+        let mut best_pool: Option<(usize, ReadyEntry)> = None;
+        for (p, heap) in self.pool_ready.iter().enumerate() {
+            let depth = self.pool_depths[p];
+            if depth > 0 && self.pool_active[p] >= depth {
+                continue;
+            }
+            if let Some(&top) = heap.peek() {
+                let better = match best_pool {
+                    None => true,
+                    Some((_, cur)) => top > cur,
+                };
+                if better {
+                    best_pool = Some((p, top));
+                }
+            }
+        }
+
+        let (pool_idx, _) = best_pool?;
+        let entry = self.pool_ready[pool_idx].pop()?;
+        self.pool_active[pool_idx] += 1;
+        self.total_active += 1;
+        Some(entry.edge)
+    }
+
+    /// Mark `edge` finished, release its pool slot, and enqueue newly unblocked dependents.
+    pub fn mark_finished(&mut self, graph: &Graph, edge: EdgeId) {
+        let pool_idx = graph.edge_pool[edge.0 as usize].0 as usize;
+        debug_assert!(self.pool_active[pool_idx] > 0);
+        self.pool_active[pool_idx] -= 1;
+        self.total_active -= 1;
+        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
+        self.is_dirty[edge.0 as usize] = false;
+
+        visit_direct_dirty_dependents(graph, edge, &self.is_dirty, &mut |dep_edge| {
+            let di = dep_edge.0 as usize;
+            debug_assert!(self.in_degree[di] > 0);
+            self.in_degree[di] -= 1;
+            if self.in_degree[di] == 0 {
+                let dep_pool = graph.edge_pool[di].0 as usize;
+                self.pool_ready[dep_pool].push(ReadyEntry {
+                    weight: graph.edge_weight[di],
+                    order: Reverse(dep_edge.0),
+                    edge: dep_edge,
+                });
+            }
+        });
+    }
+
+    pub fn pool_active(&self, pool: PoolId) -> u32 {
+        self.pool_active[pool.0 as usize]
+    }
+}
+
+fn visit_direct_dirty_producers(
+    graph: &Graph,
+    edge: EdgeId,
+    is_dirty: &[bool],
+    cb: &mut impl FnMut(EdgeId),
+) {
+    let mut stack = Vec::new();
+    for &n in graph
+        .edge_all_inputs(edge)
+        .iter()
+        .chain(graph.edge_validations(edge).iter())
+    {
+        if let Some(prod) = graph.node_in_edge(n) {
+            stack.push(prod);
+        }
+    }
+    while let Some(prod) = stack.pop() {
+        if graph.is_phony_edge(prod) {
+            for &n in graph
+                .edge_all_inputs(prod)
+                .iter()
+                .chain(graph.edge_validations(prod).iter())
+            {
+                if let Some(up) = graph.node_in_edge(n) {
+                    stack.push(up);
+                }
+            }
+        } else if is_dirty[prod.0 as usize] {
+            cb(prod);
+        }
+    }
+}
+
+fn visit_direct_dirty_dependents(
+    graph: &Graph,
+    edge: EdgeId,
+    is_dirty: &[bool],
+    cb: &mut impl FnMut(EdgeId),
+) {
+    let mut stack = Vec::new();
+    for &out_node in graph.edge_all_outputs(edge) {
+        stack.extend_from_slice(graph.node_out_edges(out_node));
+    }
+    while let Some(dep) = stack.pop() {
+        if graph.is_phony_edge(dep) {
+            for &out_node in graph.edge_all_outputs(dep) {
+                stack.extend_from_slice(graph.node_out_edges(out_node));
+            }
+        } else if is_dirty[dep.0 as usize] {
+            cb(dep);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jonin_graph::{BindingRange, EdgeSpec, GraphBuilder, PathStyle, RuleId, ScopeId};
+
+    use super::*;
+
+    #[test]
+    fn scheduler_orders_by_weight_and_respects_pool_depth() {
+        let mut b = GraphBuilder::new(PathStyle::Posix);
+        let r = b
+            .add_rule(String::from("r"), BindingRange::EMPTY)
+            .expect("rule");
+        let link_pool = b.add_pool(String::from("link"), 1).expect("pool");
+
+        let mut edges = Vec::new();
+        for (i, pool) in [(0, PoolId::DEFAULT), (1, link_pool), (2, link_pool)] {
+            let out = b.intern_node(&format!("out{i}"));
+            let e = b
+                .add_edge(EdgeSpec {
+                    rule: r,
+                    scope: ScopeId::ROOT,
+                    pool,
+                    flags: 0,
+                    bindings: BindingRange::EMPTY,
+                    explicit_inputs: &[],
+                    implicit_inputs: &[],
+                    order_only_inputs: &[],
+                    explicit_outputs: &[out],
+                    implicit_outputs: &[],
+                    validations: &[],
+                })
+                .expect("edge");
+            edges.push(e);
+        }
+        let mut graph = b.finish();
+        graph.edge_weight[0] = 4;
+        graph.edge_weight[1] = 64;
+        graph.edge_weight[2] = 16;
+
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &edges);
+        assert_eq!(sched.pop_next(), Some(EdgeId(1)));
+        // Edge 2 is in link_pool (depth 1, occupied), so edge 0 runs next.
+        assert_eq!(sched.pop_next(), Some(EdgeId(0)));
+        assert_eq!(sched.pop_next(), None);
+
+        sched.mark_finished(&graph, EdgeId(1));
+        assert_eq!(sched.pop_next(), Some(EdgeId(2)));
+        sched.mark_finished(&graph, EdgeId(0));
+        sched.mark_finished(&graph, EdgeId(2));
+        assert_eq!(sched.remaining(), 0);
+        assert_eq!(sched.active_count(), 0);
+    }
+
+    #[test]
+    fn scheduler_red_pressure_pauses_dispatch() {
+        let mut b = GraphBuilder::new(PathStyle::Posix);
+        let a = b.intern_node("a");
+        let e = b
+            .add_edge(EdgeSpec {
+                rule: RuleId::PHONY,
+                scope: ScopeId::ROOT,
+                pool: PoolId::DEFAULT,
+                flags: 0,
+                bindings: BindingRange::EMPTY,
+                explicit_inputs: &[],
+                implicit_inputs: &[],
+                order_only_inputs: &[],
+                explicit_outputs: &[a],
+                implicit_outputs: &[],
+                validations: &[],
+            })
+            .expect("edge");
+        let graph = b.finish();
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[e]);
+        sched.pressure = MemoryPressure::Red;
+        assert_eq!(sched.pop_next(), None);
+        sched.pressure = MemoryPressure::Green;
+        assert_eq!(sched.pop_next(), Some(e));
+    }
+}

@@ -12,7 +12,11 @@ pub use jonin_graph::{
     RuleId, ScopeId, SnapshotError,
 };
 pub use jonin_parse::{parse_file, parse_str, ParseError};
-pub use jonin_sched::{Bucket, MemoryPressure, Scheduler};
+pub use jonin_sched::{
+    compute_critical_path_weights, connect_from_auth, create_local_client_from_pool,
+    edge_weight_heuristic, parse_makeflags, Bucket, JobSlot, JobserverAuth, JobserverClient,
+    JobserverError, JobserverPool, MemoryPressure, ReadyScheduler,
+};
 pub use jonin_state::{
     compute_build_hash, hash_command, BuildDb, BuildHash, BuildRecord, CachedFileState, DbError,
     DepsLogError, LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,

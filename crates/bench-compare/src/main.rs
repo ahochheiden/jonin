@@ -16,6 +16,9 @@ struct Args {
     #[arg(long, help = "Path to reference ninja binary")]
     ninja_path: Option<PathBuf>,
 
+    #[arg(long, help = "Path to stock ninja binary without fork scheduling")]
+    ninja_og_path: Option<PathBuf>,
+
     #[arg(long, help = "Path to jonin binary (defaults to target/release/jonin)")]
     jonin_path: Option<PathBuf>,
 
@@ -38,6 +41,13 @@ struct Args {
 
     #[arg(
         long,
+        default_value_t = 200,
+        help = "Edge count for incremental build benchmark"
+    )]
+    inc_edges: usize,
+
+    #[arg(
+        long,
         default_value_t = 5,
         help = "Alternating passes to run (reports median)"
     )]
@@ -45,10 +55,22 @@ struct Args {
 
     #[arg(
         long,
-        default_value = "parse,null",
-        help = "Comma separated groups to run (parse,null)"
+        default_value = "parse,null,incremental,sched",
+        help = "Comma separated groups to run (parse,null,incremental,sched)"
     )]
     only: String,
+
+    #[arg(long, hide = true)]
+    exec_sleep_ms: Option<u64>,
+
+    #[arg(long, hide = true)]
+    exec_copy_in: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    exec_out: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    exec_depfile: Option<PathBuf>,
 }
 
 fn default_ninja_path() -> PathBuf {
@@ -57,6 +79,11 @@ fn default_ninja_path() -> PathBuf {
         return local;
     }
     PathBuf::from(if cfg!(windows) { "ninja.exe" } else { "ninja" })
+}
+
+fn default_ninja_og_path() -> Option<PathBuf> {
+    let local = PathBuf::from("D:/mozilla-source/ninja-og.exe");
+    local.exists().then_some(local)
 }
 
 fn default_jonin_path() -> PathBuf {
@@ -295,7 +322,7 @@ fn run_parse_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
     let snap_mib = fs::metadata(&snap_path).map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0));
 
     println!(
-        "parse benchmark ({} edges, {passes} alternating passes, median):",
+        "parse benchmark ({} edges, {passes} alternating passes, median; ratio = jonin/ninja):",
         args.edges
     );
     println!("  {:<34} {:>10.2} ms  (1.00x)", "ninja -t rules", ninja_med);
@@ -303,13 +330,13 @@ fn run_parse_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
         "  {:<34} {:>10.2} ms  ({:.2}x)",
         "jonin -t rules (cold parse)",
         jonin_parse_med,
-        ninja_med / jonin_parse_med
+        jonin_parse_med / ninja_med
     );
     println!(
         "  {:<34} {:>10.2} ms  ({:.2}x, snapshot {:.2} MiB)",
         "jonin -t rules (snapshot)",
         jonin_snap_med,
-        ninja_med / jonin_snap_med,
+        jonin_snap_med / ninja_med,
         snap_mib
     );
 
@@ -433,7 +460,7 @@ fn run_null_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
     let jonin_snap_stat_med = median(&mut jonin_snap_stat_times).as_secs_f64() * 1000.0;
 
     println!(
-        "null build benchmark ({} materialized edges, {passes} alternating passes, median):",
+        "null build benchmark ({} materialized edges, {passes} alternating passes, median; ratio = jonin/ninja):",
         args.null_edges
     );
     println!("  {:<34} {:>10.2} ms  (1.00x)", "ninja -n", ninja_med);
@@ -441,13 +468,13 @@ fn run_null_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
         "  {:<34} {:>10.2} ms  ({:.2}x)",
         "jonin -n (cold parse + rayon)",
         jonin_stat_med,
-        ninja_med / jonin_stat_med
+        jonin_stat_med / ninja_med
     );
     println!(
         "  {:<34} {:>10.2} ms  ({:.2}x)",
         "jonin -n (snapshot + rayon)",
         jonin_snap_stat_med,
-        ninja_med / jonin_snap_stat_med
+        jonin_snap_stat_med / ninja_med
     );
     if jonin_watchman_times.is_empty() {
         println!("  jonin -n (snapshot + watchman)      skipped (no watchman daemon running)");
@@ -457,10 +484,19 @@ fn run_null_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
             "  {:<34} {:>10.2} ms  ({:.2}x)",
             "jonin -n (snapshot + watchman)",
             wm_med,
-            ninja_med / wm_med
+            wm_med / ninja_med
         );
     }
 
+    if wm_prime.is_ok() && args.manifest_dir.is_none() {
+        let _ = Command::new("watchman")
+            .arg("watch-del")
+            .arg(work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = fs::remove_file(&snap_path);
     let _ = fs::remove_file(work_dir.join(".jonin_db"));
     if args.manifest_dir.is_none() {
@@ -469,9 +505,408 @@ fn run_null_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn self_exe_for_ninja() -> io::Result<String> {
+    let exe = std::env::current_exe()?;
+    Ok(exe.to_string_lossy().replace('$', "$$"))
+}
+
+fn generate_incremental_manifest(dir: &Path, edge_count: usize, self_exe: &str) -> io::Result<()> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir.join("src"))?;
+    fs::create_dir_all(dir.join("obj"))?;
+    fs::create_dir_all(dir.join("dist"))?;
+
+    let mut manifest = BufWriter::new(File::create(dir.join("build.ninja"))?);
+    writeln!(manifest, "ninja_required_version = 1.12")?;
+    writeln!(manifest, "rule cc")?;
+    writeln!(
+        manifest,
+        "  command = \"{self_exe}\" --exec-copy-in $in --exec-out $out --exec-depfile $out.d"
+    )?;
+    writeln!(manifest, "  depfile = $out.d")?;
+    writeln!(manifest, "  deps = gcc")?;
+    writeln!(manifest)?;
+    writeln!(manifest, "rule link")?;
+    writeln!(manifest, "  command = \"{self_exe}\" --exec-out $out")?;
+    writeln!(manifest)?;
+
+    for i in 0..edge_count {
+        let src = format!("src/unit_{i:04}.c");
+        let obj = format!("obj/unit_{i:04}.o");
+        fs::write(dir.join(&src), format!("int u{i} = 0;\n"))?;
+        writeln!(manifest, "build {obj}: cc {src}")?;
+    }
+
+    write!(manifest, "build dist/app.out: link")?;
+    for i in 0..edge_count {
+        write!(manifest, " obj/unit_{i:04}.o")?;
+    }
+    writeln!(manifest)?;
+    writeln!(manifest, "default dist/app.out")?;
+    manifest.flush()
+}
+
+fn run_incremental_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
+    let self_exe = self_exe_for_ninja()?;
+    let pid = std::process::id();
+    let dir_ninja = std::env::temp_dir().join(format!("jonin-bench-inc-ninja-{pid}"));
+    let dir_jonin = std::env::temp_dir().join(format!("jonin-bench-inc-jonin-{pid}"));
+    let dir_digest = std::env::temp_dir().join(format!("jonin-bench-inc-digest-{pid}"));
+
+    generate_incremental_manifest(&dir_ninja, args.inc_edges, &self_exe)?;
+    generate_incremental_manifest(&dir_jonin, args.inc_edges, &self_exe)?;
+    generate_incremental_manifest(&dir_digest, args.inc_edges, &self_exe)?;
+
+    let snap_jonin = dir_jonin.join(".jonin_graph_inc");
+    let snap_jonin_str = snap_jonin.to_str().expect("UTF-8 path");
+    let snap_digest = dir_digest.join(".jonin_graph_dig");
+    let snap_digest_str = snap_digest.to_str().expect("UTF-8 path");
+
+    // Clean builds in each workspace.
+    let _ = run_timed(ninja, &dir_ninja, &[])?;
+    let _ = run_timed(
+        jonin,
+        &dir_jonin,
+        &["--watchman=off", "--snapshot", snap_jonin_str],
+    )?;
+    let _ = run_timed(
+        jonin,
+        &dir_digest,
+        &["--watchman=off", "--digest", "--snapshot", snap_digest_str],
+    )?;
+
+    // Verify bidirectional .ninja_log v8 + .ninja_deps v4 compatibility:
+    // stock/fork ninja must consider jonin's built directory completely clean.
+    let (_, compat_out, compat_err) = run_timed(ninja, &dir_jonin, &["-n", "-d", "explain"])?;
+    if !String::from_utf8_lossy(&compat_out).contains("no work to do") {
+        return Err(io::Error::other(format!(
+            "ninja did not see jonin build as clean: {}",
+            String::from_utf8_lossy(&compat_err)
+                .lines()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        )));
+    }
+
+    let passes = args.passes.max(1);
+    let mut ninja_1 = Vec::with_capacity(passes);
+    let mut jonin_1 = Vec::with_capacity(passes);
+    let mut ninja_10 = Vec::with_capacity(passes);
+    let mut jonin_10 = Vec::with_capacity(passes);
+    let mut ninja_touch10 = Vec::with_capacity(passes);
+    let mut jonin_digest_touch10 = Vec::with_capacity(passes);
+
+    for pass in 0..passes {
+        thread::sleep(Duration::from_millis(25));
+        let body = format!("int u0 = {};\n", pass + 1);
+        fs::write(dir_ninja.join("src/unit_0000.c"), &body)?;
+        fs::write(dir_jonin.join("src/unit_0000.c"), &body)?;
+        if pass % 2 == 0 {
+            ninja_1.push(run_timed(ninja, &dir_ninja, &[])?.0);
+            jonin_1.push(
+                run_timed(
+                    jonin,
+                    &dir_jonin,
+                    &["--watchman=off", "--snapshot", snap_jonin_str],
+                )?
+                .0,
+            );
+        } else {
+            jonin_1.push(
+                run_timed(
+                    jonin,
+                    &dir_jonin,
+                    &["--watchman=off", "--snapshot", snap_jonin_str],
+                )?
+                .0,
+            );
+            ninja_1.push(run_timed(ninja, &dir_ninja, &[])?.0);
+        }
+
+        thread::sleep(Duration::from_millis(25));
+        let touch_count = 10.min(args.inc_edges);
+        for i in 0..touch_count {
+            let rel = format!("src/unit_{i:04}.c");
+            let content = format!("int u{i} = {};\n", pass + 100);
+            fs::write(dir_ninja.join(&rel), &content)?;
+            fs::write(dir_jonin.join(&rel), &content)?;
+        }
+        if pass % 2 == 0 {
+            ninja_10.push(run_timed(ninja, &dir_ninja, &[])?.0);
+            jonin_10.push(
+                run_timed(
+                    jonin,
+                    &dir_jonin,
+                    &["--watchman=off", "--snapshot", snap_jonin_str],
+                )?
+                .0,
+            );
+        } else {
+            jonin_10.push(
+                run_timed(
+                    jonin,
+                    &dir_jonin,
+                    &["--watchman=off", "--snapshot", snap_jonin_str],
+                )?
+                .0,
+            );
+            ninja_10.push(run_timed(ninja, &dir_ninja, &[])?.0);
+        }
+
+        // Same-content touch on 10 inputs: ninja rebuilds 11 edges, jonin --digest skips all.
+        thread::sleep(Duration::from_millis(25));
+        for i in 0..touch_count {
+            let rel = format!("src/unit_{i:04}.c");
+            let existing_ninja = fs::read(dir_ninja.join(&rel))?;
+            fs::write(dir_ninja.join(&rel), existing_ninja)?;
+            let existing_dig = fs::read(dir_digest.join(&rel))?;
+            fs::write(dir_digest.join(&rel), existing_dig)?;
+        }
+        ninja_touch10.push(run_timed(ninja, &dir_ninja, &[])?.0);
+        let (dig_dur, dig_out, _) = run_timed(
+            jonin,
+            &dir_digest,
+            &["--watchman=off", "--digest", "--snapshot", snap_digest_str],
+        )?;
+        if !String::from_utf8_lossy(&dig_out).contains("no work to do") {
+            return Err(io::Error::other(
+                "jonin --digest did not skip unchanged content touch",
+            ));
+        }
+        jonin_digest_touch10.push(dig_dur);
+    }
+
+    let n1 = median(&mut ninja_1).as_secs_f64() * 1000.0;
+    let j1 = median(&mut jonin_1).as_secs_f64() * 1000.0;
+    let n10 = median(&mut ninja_10).as_secs_f64() * 1000.0;
+    let j10 = median(&mut jonin_10).as_secs_f64() * 1000.0;
+    let nt10 = median(&mut ninja_touch10).as_secs_f64() * 1000.0;
+    let jt10 = median(&mut jonin_digest_touch10).as_secs_f64() * 1000.0;
+
+    println!(
+        "incremental build benchmark ({} edges, {passes} alternating passes, median; ninja compat verified; ratio = jonin/ninja):",
+        args.inc_edges
+    );
+    println!(
+        "  {:<38} {:>10.2} ms  (1.00x)",
+        "ninja (1 changed input)", n1
+    );
+    println!(
+        "  {:<38} {:>10.2} ms  ({:.2}x)",
+        "jonin (1 changed input, snapshot)",
+        j1,
+        j1 / n1
+    );
+    println!(
+        "  {:<38} {:>10.2} ms  (1.00x)",
+        "ninja (10 changed inputs)", n10
+    );
+    println!(
+        "  {:<38} {:>10.2} ms  ({:.2}x)",
+        "jonin (10 changed inputs, snapshot)",
+        j10,
+        j10 / n10
+    );
+    println!(
+        "  {:<38} {:>10.2} ms  (1.00x)",
+        "ninja (10 same-content touches)", nt10
+    );
+    println!(
+        "  {:<38} {:>10.2} ms  ({:.2}x)",
+        "jonin --digest (10 same-content)",
+        jt10,
+        jt10 / nt10
+    );
+
+    let _ = fs::remove_dir_all(&dir_ninja);
+    let _ = fs::remove_dir_all(&dir_jonin);
+    let _ = fs::remove_dir_all(&dir_digest);
+    Ok(())
+}
+
+fn run_sched_group(
+    args: &Args,
+    ninja: &Path,
+    ninja_og: Option<&Path>,
+    jonin: &Path,
+) -> io::Result<()> {
+    const SHORT_COUNT: usize = 12;
+    const HEAVY_COUNT: usize = 2;
+    const SHORT_MS: u64 = 60;
+    const HEAVY_MS: u64 = 350;
+
+    let self_exe = self_exe_for_ninja()?;
+    let work_dir = std::env::temp_dir().join(format!("jonin-bench-sched-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(work_dir.join("obj"))?;
+
+    let mut manifest = BufWriter::new(File::create(work_dir.join("build.ninja"))?);
+    writeln!(manifest, "ninja_required_version = 1.12")?;
+    writeln!(manifest, "rule work")?;
+    writeln!(
+        manifest,
+        "  command = \"{self_exe}\" --exec-sleep-ms $ms --exec-out $out"
+    )?;
+    writeln!(manifest)?;
+
+    let mut all_outs = Vec::new();
+    let mut seed_log = String::from("# ninja log v8\n");
+
+    for i in 0..SHORT_COUNT {
+        let out = format!("obj/short_{i:02}.o");
+        writeln!(manifest, "build {out}: work")?;
+        writeln!(manifest, "  ms = {SHORT_MS}")?;
+        use std::fmt::Write as _;
+        let _ = writeln!(seed_log, "0\t50\t1\t{out}\tdeadbeef");
+        all_outs.push(out);
+    }
+    for i in 0..HEAVY_COUNT {
+        let out = format!("obj/heavy_{i:02}.o");
+        writeln!(manifest, "build {out}: work")?;
+        writeln!(manifest, "  ms = {HEAVY_MS}")?;
+        use std::fmt::Write as _;
+        let _ = writeln!(seed_log, "0\t65000\t1\t{out}\tdeadbeef");
+        all_outs.push(out);
+    }
+
+    writeln!(manifest, "build all: phony {}", all_outs.join(" "))?;
+    writeln!(manifest, "default all")?;
+    manifest.flush()?;
+    drop(manifest);
+    fs::write(work_dir.join("seed.log"), seed_log)?;
+
+    let clean_outputs = |dir: &Path| -> io::Result<()> {
+        let _ = fs::remove_dir_all(dir.join("obj"));
+        fs::create_dir_all(dir.join("obj"))?;
+        let _ = fs::remove_file(dir.join(".ninja_log"));
+        let _ = fs::remove_file(dir.join(".jonin_db"));
+        Ok(())
+    };
+
+    let passes = args.passes.clamp(1, 3);
+    let mut og_times = Vec::new();
+    let mut fork_times = Vec::with_capacity(passes);
+    let mut jonin_times = Vec::with_capacity(passes);
+
+    for _ in 0..passes {
+        if let Some(og) = ninja_og {
+            clean_outputs(&work_dir)?;
+            og_times.push(run_timed(og, &work_dir, &["-j", "4"])?.0);
+        }
+
+        clean_outputs(&work_dir)?;
+        fork_times.push(
+            run_timed(
+                ninja,
+                &work_dir,
+                &[
+                    "-j",
+                    "4",
+                    "--seed-edge-weights=seed.log",
+                    "--jobserver-pool",
+                ],
+            )?
+            .0,
+        );
+
+        clean_outputs(&work_dir)?;
+        jonin_times.push(
+            run_timed(
+                jonin,
+                &work_dir,
+                &[
+                    "-j",
+                    "4",
+                    "--seed-edge-weights=seed.log",
+                    "--jobserver-pool",
+                    "--watchman=off",
+                ],
+            )?
+            .0,
+        );
+    }
+
+    let fork_med = median(&mut fork_times).as_secs_f64() * 1000.0;
+    let jonin_med = median(&mut jonin_times).as_secs_f64() * 1000.0;
+
+    println!(
+        "sched benchmark ({SHORT_COUNT}x{SHORT_MS}ms + {HEAVY_COUNT}x{HEAVY_MS}ms, -j4, {passes} passes, median; ratio = time/ref):"
+    );
+    if og_times.is_empty() {
+        println!(
+            "  {:<42} {:>10.2} ms  (1.00x)",
+            "ninja fork -j4 (seed weights + jobserver)", fork_med
+        );
+        println!(
+            "  {:<42} {:>10.2} ms  ({:.2}x)",
+            "jonin -j4 (seed weights + jobserver)",
+            jonin_med,
+            jonin_med / fork_med
+        );
+    } else {
+        let og_med = median(&mut og_times).as_secs_f64() * 1000.0;
+        println!(
+            "  {:<42} {:>10.2} ms  (1.00x)",
+            "ninja-og -j4 (unweighted)", og_med
+        );
+        println!(
+            "  {:<42} {:>10.2} ms  ({:.2}x vs og)",
+            "ninja fork -j4 (seed weights + jobserver)",
+            fork_med,
+            fork_med / og_med
+        );
+        println!(
+            "  {:<42} {:>10.2} ms  ({:.2}x vs og, {:.2}x vs fork)",
+            "jonin -j4 (seed weights + jobserver)",
+            jonin_med,
+            jonin_med / og_med,
+            jonin_med / fork_med
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+    Ok(())
+}
+
+fn handle_helper_mode(args: &Args) -> Option<io::Result<()>> {
+    let out = args.exec_out.as_ref()?;
+    Some((|| -> io::Result<()> {
+        if let Some(ms) = args.exec_sleep_ms {
+            thread::sleep(Duration::from_millis(ms));
+        }
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        if let Some(src) = &args.exec_copy_in {
+            let bytes = fs::read(src)?;
+            fs::write(out, bytes)?;
+            if let Some(depfile) = &args.exec_depfile {
+                let out_s = out.to_string_lossy().replace('\\', "/");
+                let src_s = src.to_string_lossy().replace('\\', "/");
+                fs::write(depfile, format!("{out_s}: {src_s}\n"))?;
+            }
+        } else {
+            fs::write(out, b"ok\n")?;
+        }
+        Ok(())
+    })())
+}
+
 fn main() {
     let args = Args::parse();
+    if let Some(res) = handle_helper_mode(&args) {
+        if let Err(err) = res {
+            eprintln!("bench-compare helper error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let ninja = args.ninja_path.clone().unwrap_or_else(default_ninja_path);
+    let ninja_og = args.ninja_og_path.clone().or_else(default_ninja_og_path);
     let jonin = args.jonin_path.clone().unwrap_or_else(default_jonin_path);
 
     let groups: Vec<&str> = args.only.split(',').map(str::trim).collect();
@@ -485,6 +920,18 @@ fn main() {
             }
             "null" => {
                 if let Err(err) = run_null_group(&args, &ninja, &jonin) {
+                    eprintln!("bench-compare: {err}");
+                    std::process::exit(1);
+                }
+            }
+            "incremental" => {
+                if let Err(err) = run_incremental_group(&args, &ninja, &jonin) {
+                    eprintln!("bench-compare: {err}");
+                    std::process::exit(1);
+                }
+            }
+            "sched" => {
+                if let Err(err) = run_sched_group(&args, &ninja, ninja_og.as_deref(), &jonin) {
                     eprintln!("bench-compare: {err}");
                     std::process::exit(1);
                 }

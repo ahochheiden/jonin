@@ -568,26 +568,10 @@ pub fn run_build_with_executor<E: Executor>(
             let start_ms = end_ms.saturating_sub(dur_ms);
             let cmd_hash = ninja_command_hash(&hash_cmd);
 
-            let is_restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
-            let mut outputs_unchanged = is_restat && !res.output_states.is_empty();
             let mut primary_out_mtime = 0i64;
             for (idx, &(nid, raw_st)) in res.output_states.iter().enumerate() {
                 let out_path = graph.node_path(nid);
-                let prev_st = hfs.node_state(nid);
                 let st = hfs.update_node_state(nid, out_path, raw_st);
-                if outputs_unchanged {
-                    let same = prev_st.is_some_and(|old| {
-                        old.exists
-                            && st.exists
-                            && ((old.mtime_nanos == st.mtime_nanos && old.size == st.size)
-                                || (opts.use_digests
-                                    && old.digest.is_some()
-                                    && old.digest == st.digest))
-                    });
-                    if !same {
-                        outputs_unchanged = false;
-                    }
-                }
                 if idx == 0 {
                     primary_out_mtime = st.mtime_nanos;
                 }
@@ -663,16 +647,10 @@ pub fn run_build_with_executor<E: Executor>(
                 }
             }
 
-            let restat_pruned = if outputs_unchanged {
-                let pruned = sched.mark_finished_unchanged(graph, edge, |dep| {
-                    is_edge_self_clean(graph, &hfs, db, dep)
-                });
-                total = total.saturating_sub(pruned);
-                pruned
-            } else {
-                sched.mark_finished(graph, edge);
-                0
-            };
+            let restat_pruned = sched.mark_finished_unchanged(graph, edge, |dep| {
+                is_edge_self_clean(graph, &hfs, db, dep)
+            });
+            total = total.saturating_sub(restat_pruned);
 
             if events.is_enabled() {
                 let outs: Vec<&str> = graph
@@ -1239,6 +1217,55 @@ mod tests {
         fs::write(dir.join("inc.h"), b"v2 longer").expect("edit inc.h");
         let r3 = run_build(&mut graph, &mut db, &opts).expect("header build");
         assert_eq!((r3.failures, r3.edges_run), (0, 1));
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.txt"), b"v3 longer still").expect("edit a.txt");
+        let r4 = run_build(&mut graph, &mut db, &opts).expect("generated header build");
+        assert_eq!((r4.failures, r4.edges_run), (0, 2));
+        let r5 = run_build(&mut graph, &mut db, &opts).expect("null build 2");
+        assert_eq!((r5.failures, r5.edges_run), (0, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_reruns_edge_with_always_dirty_phony_input_after_unchanged_upstream() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-always-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+
+        let (copy_cmd, keep_cmd) = if cfg!(windows) {
+            (
+                "copy /y $in $out > nul",
+                "cmd /c \"if not exist $out copy /y $in $out > nul\"",
+            )
+        } else {
+            ("cp $in $out", "test -e $out || cp $in $out")
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nrule keep\n  command = {keep_cmd}\nbuild always: phony\nbuild mid.txt: keep a.txt\nbuild out.txt: cp mid.txt | always\ndefault out.txt\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("clean build");
+        assert_eq!((r1.failures, r1.edges_run), (0, 2));
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("always dirty build");
+        assert_eq!((r2.failures, r2.edges_run), (0, 1));
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.txt"), b"v2 longer").expect("edit a.txt");
+        let r3 = run_build(&mut graph, &mut db, &opts).expect("upstream build");
+        assert_eq!((r3.failures, r3.edges_run), (0, 2));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -32,6 +32,9 @@ pub struct SyncScope<'a> {
     pub wanted_db_paths: &'a [DbPathId],
 }
 
+const UNKNOWN_NODE: u32 = u32::MAX;
+const NOT_A_NODE: u32 = u32::MAX - 1;
+
 #[derive(Debug)]
 pub struct ExtraStates {
     base_dir: PathBuf,
@@ -119,6 +122,14 @@ impl HashFs {
     }
 
     pub fn compute_fingerprints(&mut self, graph: &Graph, db: &BuildDb) {
+        self.db_path_nodes = (0..db.path_count() as DbPathId)
+            .into_par_iter()
+            .map(|id| {
+                graph
+                    .find_node(db.path_str(id))
+                    .map_or(NOT_A_NODE, |node| node.0)
+            })
+            .collect();
         self.node_fingerprints = self
             .node_states
             .par_iter()
@@ -151,7 +162,25 @@ impl HashFs {
         }
     }
 
+    pub fn dep_node(&self, id: DbPathId) -> Option<NodeId> {
+        let node = *self.db_path_nodes.get(id as usize)?;
+        (node < NOT_A_NODE).then_some(NodeId(node))
+    }
+
+    pub fn dep_state(&self, graph: &Graph, db: &BuildDb, id: DbPathId) -> FileState {
+        self.dep_node(id)
+            .and_then(|node| self.node_state(node))
+            .or_else(|| self.db_path_state(id))
+            .or_else(|| self.path_state(graph, db.path_str(id)))
+            .unwrap_or_default()
+    }
+
     pub fn db_path_fingerprint(&self, graph: &Graph, db: &BuildDb, id: DbPathId) -> u64 {
+        if let Some(node) = self.dep_node(id) {
+            if self.node_state(node).is_some() {
+                return self.node_fingerprint(graph, node);
+            }
+        }
         match self.db_path_fingerprints.get(id as usize) {
             Some(&fingerprint) if fingerprint != 0 => fingerprint,
             _ => {
@@ -171,18 +200,16 @@ impl HashFs {
         db: &BuildDb,
         id: DbPathId,
     ) -> Option<NodeId> {
-        const UNKNOWN: u32 = u32::MAX;
-        const NOT_A_NODE: u32 = u32::MAX - 1;
         let idx = id as usize;
         if idx >= self.db_path_nodes.len() {
-            self.db_path_nodes.resize(idx + 1, UNKNOWN);
+            self.db_path_nodes.resize(idx + 1, UNKNOWN_NODE);
         }
-        if self.db_path_nodes[idx] == UNKNOWN {
+        if self.db_path_nodes[idx] == UNKNOWN_NODE {
             self.db_path_nodes[idx] = graph
                 .find_node(db.path_str(id))
                 .map_or(NOT_A_NODE, |node| node.0);
         }
-        (self.db_path_nodes[idx] != NOT_A_NODE).then(|| NodeId(self.db_path_nodes[idx]))
+        self.dep_node(id)
     }
 
     pub fn path_state(&self, graph: &Graph, path: &str) -> Option<FileState> {

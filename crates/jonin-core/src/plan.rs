@@ -126,6 +126,12 @@ pub fn compute_plan_for_edges(
     for (&edge, self_reason) in topo_edges.iter().zip(self_reasons) {
         let self_reason = self_reason?;
         let reason = dirty_input(graph, edge, &is_dirty)
+            .or_else(|| {
+                self_reason
+                    .is_none()
+                    .then(|| dirty_discovered_dep(graph, fs, db, edge, &is_dirty))
+                    .flatten()
+            })
             .map(|input| {
                 if collect_explanations {
                     let out = graph.edge_all_outputs(edge).first();
@@ -174,6 +180,25 @@ fn dirty_input(graph: &Graph, edge: EdgeId, is_dirty: &[bool]) -> Option<NodeId>
     graph.edge_all_inputs(edge)[..count]
         .iter()
         .copied()
+        .find(|&node| {
+            graph
+                .node_in_edge(node)
+                .is_some_and(|in_edge| is_dirty[in_edge.0 as usize])
+        })
+}
+
+fn dirty_discovered_dep(
+    graph: &Graph,
+    fs: &HashFs,
+    db: &BuildDb,
+    edge: EdgeId,
+    is_dirty: &[bool],
+) -> Option<NodeId> {
+    let primary = graph.edge_all_outputs(edge).first()?;
+    let rec = db.get_record(graph.node_path(*primary))?;
+    db.record_dep_ids(rec)
+        .iter()
+        .filter_map(|&dep_id| fs.dep_node(dep_id))
         .find(|&node| {
             graph
                 .node_in_edge(node)
@@ -286,7 +311,10 @@ fn edge_self_dirty_reason(
     let mut dirty_input_path: Option<&str> = None;
 
     for &in_node in non_order_inputs {
-        if graph.node_in_edge(in_node).is_some() {
+        if let Some(in_edge) = graph.node_in_edge(in_node) {
+            if dirty_input_path.is_none() && is_always_dirty_phony(graph, fs, in_edge) {
+                dirty_input_path = Some(graph.node_path(in_node));
+            }
             if let Some(st) = fs.node_state(in_node) {
                 if st.exists && st.mtime_nanos > max_input_mtime {
                     max_input_mtime = st.mtime_nanos;
@@ -417,10 +445,7 @@ fn edge_self_dirty_reason(
         }
 
         for &dep_id in db.record_dep_ids(rec) {
-            let st = fs.db_path_state(dep_id).unwrap_or_else(|| {
-                let dep = db.path_str(dep_id);
-                fs.path_state(graph, dep).unwrap_or_default()
-            });
+            let st = fs.dep_state(graph, db, dep_id);
             if !st.exists {
                 let dep = db.path_str(dep_id);
                 return Ok(Some(if explain {
@@ -467,6 +492,35 @@ pub(crate) fn expand_hash_command(graph: &Graph, edge: EdgeId, out: &mut String)
         out.push_str(";rspfile=");
         out.push_str(&content);
     }
+}
+
+fn is_always_dirty_phony(graph: &Graph, fs: &HashFs, edge: EdgeId) -> bool {
+    if !graph.is_phony_edge(edge) {
+        return false;
+    }
+    let missing = |node: &NodeId| !fs.node_state(*node).is_some_and(|st| st.exists);
+    let mut pending = vec![edge];
+    let mut seen = Vec::new();
+    while let Some(cur) = pending.pop() {
+        if !graph.is_phony_edge(cur) || seen.contains(&cur) {
+            continue;
+        }
+        seen.push(cur);
+        let inputs = graph.edge_all_inputs(cur);
+        if inputs.is_empty() && graph.edge_all_outputs(cur).iter().any(missing) {
+            return true;
+        }
+        let ei = cur.0 as usize;
+        let count = (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+        for node in &inputs[..count] {
+            match graph.node_in_edge(*node) {
+                Some(in_edge) => pending.push(in_edge),
+                None if missing(node) => return true,
+                None => {}
+            }
+        }
+    }
+    false
 }
 
 fn alias_edge(graph: &Graph, fs: &HashFs, node: NodeId) -> Option<EdgeId> {

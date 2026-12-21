@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
-use jonin_fs::{stat_path, to_cached, HashFs, SyncReport, WatchmanMode};
+use jonin_fs::{stat_path, to_cached, FsView, HashFs, SyncReport, WatchmanMode};
 use jonin_graph::{canonicalize_path, edge_flags, EdgeId, Graph, PoolId};
+use jonin_parse::parse_dyndep_file;
 use jonin_sched::{
     bucket_for_edge, compute_critical_path_weights, connect_from_auth,
     create_local_client_from_pool, parse_makeflags, Bucket, JobSlot, JobserverAuth,
@@ -86,6 +87,7 @@ pub enum BuildError {
     Plan(PlanError),
     Exec(String),
     SeedWeights(String),
+    Dyndep(String),
 }
 
 impl fmt::Display for BuildError {
@@ -95,6 +97,7 @@ impl fmt::Display for BuildError {
             Self::Plan(err) => write!(f, "{err}"),
             Self::Exec(msg) => write!(f, "{msg}"),
             Self::SeedWeights(msg) => write!(f, "{msg}"),
+            Self::Dyndep(msg) => write!(f, "dyndep error: {msg}"),
         }
     }
 }
@@ -125,6 +128,16 @@ pub fn run_build_with_executor<E: Executor>(
     opts: &RunOptions,
     executor: &mut E,
 ) -> Result<BuildSummary, BuildError> {
+    let dyndep_files = collect_dyndep_edges(graph);
+    if !dyndep_files.is_empty() {
+        for (dd_path, edges) in &dyndep_files {
+            let full = resolve_build_path(&opts.base_dir, dd_path);
+            if full.exists() {
+                load_dyndep_for_edges(graph, &full, edges)?;
+            }
+        }
+    }
+
     let sync_start = Instant::now();
     let mut hfs = HashFs::new(opts.base_dir.clone(), graph.node_count(), opts.use_digests);
     let sync_report = hfs
@@ -474,6 +487,33 @@ pub fn run_build_with_executor<E: Executor>(
                 );
             }
 
+            if !dyndep_files.is_empty() {
+                let out_paths: Vec<String> = graph
+                    .edge_all_outputs(edge)
+                    .iter()
+                    .map(|&n| graph.node_path(n).to_owned())
+                    .collect();
+                for out_rel in out_paths {
+                    if let Some(target_edges) = dyndep_files.get(&out_rel) {
+                        let full = resolve_build_path(&opts.base_dir, &out_rel);
+                        if full.exists() {
+                            let old_inputs: Vec<Vec<jonin_graph::NodeId>> = target_edges
+                                .iter()
+                                .map(|&target| graph.edge_all_inputs(target).to_vec())
+                                .collect();
+                            let added = load_dyndep_for_edges(graph, &full, target_edges)?;
+                            for (&target, old) in target_edges.iter().zip(&old_inputs) {
+                                sched.add_inputs(graph, target, old);
+                            }
+                            for nid in added {
+                                let p = graph.node_path(nid).to_owned();
+                                let _ = hfs.stat(nid, &p);
+                            }
+                        }
+                    }
+                }
+            }
+
             if outputs_unchanged {
                 let pruned = sched.mark_finished_unchanged(graph, edge, |dep| {
                     is_edge_self_clean(graph, &hfs, db, dep)
@@ -767,24 +807,85 @@ fn build_action_spec(
     }
 }
 
+fn collect_dyndep_edges(graph: &Graph) -> HashMap<String, Vec<EdgeId>> {
+    let mut map: HashMap<String, Vec<EdgeId>> = HashMap::new();
+    let mut scratch = String::new();
+    for e in 0..graph.edge_count() {
+        if graph.edge_flags[e] & edge_flags::HAS_DYNDEP == 0 {
+            continue;
+        }
+        let eid = EdgeId(e as u32);
+        if graph.expand_edge_var(eid, "dyndep", &mut scratch) && !scratch.is_empty() {
+            let canon = canonicalize_path(&scratch, graph.path_style).into_owned();
+            map.entry(canon).or_default().push(eid);
+        }
+    }
+    map
+}
+
+fn load_dyndep_for_edges(
+    graph: &mut Graph,
+    dyndep_full_path: &Path,
+    expected_edges: &[EdgeId],
+) -> Result<Vec<jonin_graph::NodeId>, BuildError> {
+    let entries =
+        parse_dyndep_file(dyndep_full_path).map_err(|err| BuildError::Dyndep(err.to_string()))?;
+    let mut updates = Vec::new();
+    for entry in entries {
+        let Some(first_out) = entry.outputs.first() else {
+            continue;
+        };
+        let Some(out_nid) = graph.find_node(first_out) else {
+            continue;
+        };
+        let Some(edge) = graph.node_in_edge(out_nid) else {
+            continue;
+        };
+        if !expected_edges.contains(&edge) {
+            continue;
+        }
+        updates.push((
+            edge,
+            entry.implicit_inputs,
+            entry.implicit_outputs,
+            entry.restat,
+        ));
+    }
+    graph
+        .apply_dyndep_entries(&updates)
+        .map_err(|err| BuildError::Dyndep(err.to_string()))
+}
+
+fn resolve_build_path(base_dir: &Path, path: &str) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
 pub fn check_manifest_needs_rebuild(
     graph: &Graph,
     base_dir: &Path,
     manifest: &Path,
 ) -> Option<String> {
     let rel = manifest.to_str()?;
-    let node = graph.find_node(rel)?;
-    let _edge = graph.node_in_edge(node)?;
     let full = if manifest.is_absolute() {
         manifest.to_path_buf()
     } else {
         base_dir.join(manifest)
     };
-    let st = stat_path(&full).ok()?;
-    if !st.exists {
-        return Some(rel.to_owned());
-    }
-    Some(rel.to_owned())
+    let (target, node) = if let Some(n) = graph.find_node(rel) {
+        (rel.to_owned(), n)
+    } else {
+        let full_str = full.to_str()?;
+        let n = graph.find_node(full_str)?;
+        (graph.node_path(n).to_owned(), n)
+    };
+    let _edge = graph.node_in_edge(node)?;
+    let _st = stat_path(&full).ok()?;
+    Some(target)
 }
 
 #[cfg(test)]
@@ -1157,6 +1258,97 @@ mod tests {
         thread::sleep(Duration::from_millis(25));
         fs::write(dir.join("in.txt"), b"v2").expect("edit in.txt");
         let r2 = run_build(&mut graph, &mut db, &opts).expect("restat build");
+        assert_eq!(r2.failures, 0);
+        assert_eq!(r2.edges_run, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_waits_for_the_producer_of_a_dyndep_input() {
+        let dir =
+            std::env::temp_dir().join(format!("jonin-e2e-dyndep-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("in.txt"), b"v1").expect("write in.txt");
+
+        let (dd_cmd, slow_cmd, copy_cmd) = if cfg!(windows) {
+            (
+                "cmd /c \"(echo ninja_dyndep_version = 1& echo build out.txt: dyndep ^| gen.h) > $out\"",
+                "cmd /c \"ping -n 2 127.0.0.1 > nul & echo h> $out\"",
+                "copy /y gen.h $out > nul",
+            )
+        } else {
+            (
+                "printf 'ninja_dyndep_version = 1\\nbuild out.txt: dyndep | gen.h\\n' > $out",
+                "sleep 1; echo h > $out",
+                "cp gen.h $out",
+            )
+        };
+        let manifest = format!(
+            "rule scan\n  command = {dd_cmd}\nrule slow\n  command = {slow_cmd}\nrule cc\n  command = {copy_cmd}\nbuild deps.dd: scan in.txt\nbuild gen.h: slow\nbuild out.txt: cc in.txt || deps.dd\n  dyndep = deps.dd\ndefault out.txt gen.h\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let summary = run_build(&mut graph, &mut db, &opts).expect("dyndep build");
+        assert_eq!(
+            (summary.edges_run, summary.failures, summary.exit_code),
+            (3, 0, 0)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_loads_dyndep_file_and_tracks_dynamic_input() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-dyndep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("in.txt"), b"v1").expect("write in.txt");
+        fs::write(dir.join("extra.h"), b"h1").expect("write extra.h");
+
+        let dd_cmd = if cfg!(windows) {
+            "cmd /c \"(echo ninja_dyndep_version = 1& echo build out.txt: dyndep ^| extra.h) > $out\""
+        } else {
+            "printf 'ninja_dyndep_version = 1\\nbuild out.txt: dyndep | extra.h\\n' > $out"
+        };
+        let copy_cmd = if cfg!(windows) {
+            "copy /y $in $out > nul"
+        } else {
+            "cp $in $out"
+        };
+        let manifest = format!(
+            "rule scan\n  command = {dd_cmd}\nrule cc\n  command = {copy_cmd}\nbuild deps.dd: scan in.txt\nbuild out.txt: cc in.txt || deps.dd\n  dyndep = deps.dd\ndefault out.txt\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("initial dyndep build");
+        assert_eq!(r1.failures, 0);
+        assert_eq!(r1.edges_run, 2);
+
+        // Editing the dynamically discovered extra.h must dirty out.txt on the next run.
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("extra.h"), b"h2").expect("edit extra.h");
+        let mut graph2 = parse_str(&manifest).expect("reparse");
+        let r2 = run_build(&mut graph2, &mut db, &opts).expect("incremental dyndep build");
         assert_eq!(r2.failures, 0);
         assert_eq!(r2.edges_run, 1);
 

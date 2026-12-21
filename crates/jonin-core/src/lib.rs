@@ -16,7 +16,9 @@ pub use jonin_graph::{
     decode_snapshot, edge_flags, encode_snapshot, read_snapshot, write_snapshot, EdgeId, Graph,
     NodeId, PoolId, RuleId, ScopeId, SnapshotError,
 };
-pub use jonin_parse::{parse_file, parse_str, ParseError};
+pub use jonin_parse::{
+    parse_dyndep_bytes, parse_dyndep_file, parse_file, parse_str, DyndepEntry, ParseError,
+};
 pub use jonin_sched::{
     bucket_for_edge, classify_pressure, compute_critical_path_weights, connect_from_auth,
     create_local_client_from_pool, edge_weight_heuristic, parse_makeflags, sample_system_memory,

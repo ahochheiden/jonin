@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use jonin_graph::{EdgeId, Graph, PoolId};
+use jonin_graph::{EdgeId, Graph, NodeId, PoolId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryPressure {
@@ -222,6 +222,30 @@ impl ReadyScheduler {
             self.active_heavy += 1;
         }
         Some(entry.edge)
+    }
+
+    pub fn add_inputs(&mut self, graph: &Graph, edge: EdgeId, old_inputs: &[NodeId]) {
+        let ei = edge.0 as usize;
+        if !self.is_dirty[ei] {
+            return;
+        }
+        let old_producers: Vec<EdgeId> = old_inputs
+            .iter()
+            .filter_map(|&node| graph.node_in_edge(node))
+            .collect();
+        let mut new_producers: Vec<EdgeId> = graph
+            .edge_all_inputs(edge)
+            .iter()
+            .filter_map(|&node| graph.node_in_edge(node))
+            .filter(|producer| {
+                *producer != edge
+                    && self.is_dirty[producer.0 as usize]
+                    && !old_producers.contains(producer)
+            })
+            .collect();
+        new_producers.sort_unstable();
+        new_producers.dedup();
+        self.in_degree[ei] += new_producers.len() as u32;
     }
 
     fn release_active(&mut self, graph: &Graph, edge: EdgeId) {

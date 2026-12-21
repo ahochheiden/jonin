@@ -1,8 +1,10 @@
+pub mod dyndep;
 pub mod lexer;
 pub mod parser;
 
 use jonin_graph::{Graph, PathStyle};
 
+pub use dyndep::{parse_dyndep_bytes, parse_dyndep_file, DyndepEntry};
 pub use lexer::{Lexer, ParseError, Token};
 pub use parser::{DiskFileReader, FileReader, ManifestParser};
 

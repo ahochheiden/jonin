@@ -208,6 +208,147 @@ impl Graph {
         }
     }
 
+    /// Inject dynamic implicit inputs, implicit outputs, and `restat` flags discovered from
+    /// a `dyndep` file, rebuilding the affected CSR adjacency arrays.
+    pub fn apply_dyndep_entries(
+        &mut self,
+        updates: &[(EdgeId, Vec<String>, Vec<String>, bool)],
+    ) -> Result<Vec<NodeId>, GraphError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut added_nodes = Vec::new();
+        let mut by_edge: HashMap<EdgeId, (Vec<NodeId>, Vec<NodeId>, bool)> =
+            HashMap::with_capacity(updates.len());
+
+        for (edge, imp_ins, imp_outs, restat) in updates {
+            let mut in_ids = Vec::with_capacity(imp_ins.len());
+            for path in imp_ins {
+                let (nid, inserted) = self.intern_dynamic_node(path);
+                if inserted {
+                    added_nodes.push(nid);
+                }
+                in_ids.push(nid);
+            }
+            let mut out_ids = Vec::with_capacity(imp_outs.len());
+            for path in imp_outs {
+                let (nid, inserted) = self.intern_dynamic_node(path);
+                if inserted {
+                    added_nodes.push(nid);
+                }
+                if let Some(existing) = self.node_in_edge[nid.0 as usize].get() {
+                    if existing != *edge {
+                        return Err(GraphError::MultipleRulesGenerate(
+                            self.paths.path(nid).to_owned(),
+                        ));
+                    }
+                }
+                self.node_in_edge[nid.0 as usize] = OptionalEdgeId::some(*edge);
+                out_ids.push(nid);
+            }
+            if *restat {
+                self.edge_flags[edge.0 as usize] |= edge_flags::RESTAT;
+            }
+            by_edge.insert(*edge, (in_ids, out_ids, *restat));
+        }
+
+        let edge_count = self.edge_count();
+        let mut new_in_offsets = Vec::with_capacity(edge_count + 1);
+        let mut new_inputs = Vec::with_capacity(self.edge_inputs.len());
+        let mut new_out_offsets = Vec::with_capacity(edge_count + 1);
+        let mut new_outputs = Vec::with_capacity(self.edge_outputs.len());
+        new_in_offsets.push(0);
+        new_out_offsets.push(0);
+
+        for e in 0..edge_count {
+            let eid = EdgeId(e as u32);
+            let old_in = &self.edge_inputs
+                [self.edge_in_offsets[e] as usize..self.edge_in_offsets[e + 1] as usize];
+            let old_out = &self.edge_outputs
+                [self.edge_out_offsets[e] as usize..self.edge_out_offsets[e + 1] as usize];
+            let counts = &mut self.edge_io[e];
+
+            if let Some((extra_in, extra_out, _)) = by_edge.get(&eid) {
+                let split = (counts.explicit_in + counts.implicit_in) as usize;
+                new_inputs.extend_from_slice(&old_in[..split]);
+                for &nid in extra_in {
+                    if !old_in[..split].contains(&nid) {
+                        new_inputs.push(nid);
+                        counts.implicit_in += 1;
+                    }
+                }
+                new_inputs.extend_from_slice(&old_in[split..]);
+
+                new_outputs.extend_from_slice(old_out);
+                for &nid in extra_out {
+                    if !old_out.contains(&nid) {
+                        new_outputs.push(nid);
+                        counts.implicit_out += 1;
+                    }
+                }
+            } else {
+                new_inputs.extend_from_slice(old_in);
+                new_outputs.extend_from_slice(old_out);
+            }
+
+            new_in_offsets.push(new_inputs.len() as u32);
+            new_out_offsets.push(new_outputs.len() as u32);
+        }
+
+        self.edge_in_offsets = new_in_offsets;
+        self.edge_inputs = new_inputs;
+        self.edge_out_offsets = new_out_offsets;
+        self.edge_outputs = new_outputs;
+        self.rebuild_node_out_edges();
+        Ok(added_nodes)
+    }
+
+    fn intern_dynamic_node(&mut self, path: &str) -> (NodeId, bool) {
+        let (canonical, slash_bits) = canonicalize_path_with_slash_bits(path, self.path_style);
+        let (id, inserted) = self.paths.intern(&canonical);
+        if inserted {
+            self.node_in_edge.push(OptionalEdgeId::NONE);
+            self.node_flags.push(0);
+            if slash_bits != 0 {
+                self.paths.set_slash_bits(id, slash_bits);
+            }
+        }
+        (id, inserted)
+    }
+
+    fn rebuild_node_out_edges(&mut self) {
+        let node_count = self.paths.len();
+        let edge_count = self.edge_rule.len();
+        let mut degrees = vec![0u32; node_count];
+        for &node in &self.edge_inputs {
+            degrees[node.0 as usize] += 1;
+        }
+        let mut node_out_offsets = Vec::with_capacity(node_count + 1);
+        let mut running = 0u32;
+        for &deg in &degrees {
+            node_out_offsets.push(running);
+            running = running
+                .checked_add(deg)
+                .expect("outgoing edge count exceeds u32::MAX");
+        }
+        node_out_offsets.push(running);
+        let mut cursor = node_out_offsets[..node_count].to_vec();
+        let mut node_out_edges = vec![EdgeId(0); running as usize];
+        for e in 0..edge_count {
+            let start = self.edge_in_offsets[e] as usize;
+            let end = self.edge_in_offsets[e + 1] as usize;
+            let eid = EdgeId(e as u32);
+            for &node in &self.edge_inputs[start..end] {
+                let slot = cursor[node.0 as usize] as usize;
+                node_out_edges[slot] = eid;
+                cursor[node.0 as usize] += 1;
+            }
+        }
+        self.node_out_offsets = node_out_offsets;
+        self.node_out_edges = node_out_edges;
+    }
+
     pub fn lookup_top_level_var(&self, name: &str) -> Option<&str> {
         self.bindings.lookup_scope_var(ScopeId::ROOT, name)
     }

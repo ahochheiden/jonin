@@ -377,10 +377,14 @@ impl BuildDb {
     }
 
     pub fn write_file(&self, path: &Path) -> io::Result<()> {
+        Self::write_encoded(path, &self.encode())
+    }
+
+    pub fn write_encoded(path: &Path, encoded: &[u8]) -> io::Result<()> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, self.encode())?;
+        fs::write(&tmp, encoded)?;
         fs::rename(&tmp, path)
     }
 

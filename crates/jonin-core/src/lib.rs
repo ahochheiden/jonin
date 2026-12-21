@@ -6,7 +6,7 @@ pub mod status;
 
 pub use builder::{
     check_manifest_needs_rebuild, guess_parallelism, resolve_state_dir, run_build,
-    run_build_with_executor, BuildError, BuildSummary, RunOptions,
+    run_build_with_executor, BuildError, BuildSummary, RunOptions, DEFAULT_CHECKPOINT_INTERVAL,
 };
 pub use events::{
     format_done_event, format_finish_event, format_plan_event, format_start_event, EventEmitter,

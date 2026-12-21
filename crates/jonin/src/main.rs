@@ -10,6 +10,7 @@ use jonin_core::{
     check_manifest_needs_rebuild, manifests_fresh, parse_file, read_snapshot, resolve_state_dir,
     run_build, stat_path, to_cached, write_snapshot, BuildDb, EdgeWeighting, EventFormat, Graph,
     LogLoadStatus, NinjaDepsLog, NinjaLog, RunOptions, WatchmanMode, COMPAT_NINJA_VERSION,
+    DEFAULT_CHECKPOINT_INTERVAL,
 };
 use tools::{print_tool_list, run_tool, ToolContext};
 
@@ -192,6 +193,7 @@ fn main() -> ExitCode {
                 jobserver_pool: cli.jobserver_pool,
                 seed_edge_weights: cli.seed_edge_weights.clone(),
                 edge_weighting,
+                checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
                 watchman: watchman_mode,
                 use_digests: cli.digest,
                 event_format,
@@ -247,6 +249,7 @@ fn main() -> ExitCode {
         jobserver_pool: cli.jobserver_pool,
         seed_edge_weights: cli.seed_edge_weights,
         edge_weighting,
+        checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
         watchman: watchman_mode,
         use_digests: cli.digest,
         event_format,

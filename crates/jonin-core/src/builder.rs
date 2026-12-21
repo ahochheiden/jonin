@@ -3,6 +3,7 @@ use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
@@ -18,7 +19,8 @@ use jonin_sched::{
 };
 use jonin_state::{
     compute_build_hash, file_fingerprint, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb,
-    BuildRecord, CachedFileState, DbPathId, LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
+    BuildRecord, CachedFileState, DbPathId, DepsLogAppender, LogLoadStatus, NinjaLog,
+    NinjaLogEntry,
 };
 
 use crate::events::{EventEmitter, EventFormat, FinishEvent, StartEvent};
@@ -46,10 +48,13 @@ pub struct RunOptions {
     pub jobserver_pool: bool,
     pub seed_edge_weights: Option<PathBuf>,
     pub edge_weighting: EdgeWeighting,
+    pub checkpoint_interval: Duration,
     pub watchman: WatchmanMode,
     pub use_digests: bool,
     pub event_format: EventFormat,
 }
+
+pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Default for RunOptions {
     fn default() -> Self {
@@ -69,6 +74,7 @@ impl Default for RunOptions {
             jobserver_pool: false,
             seed_edge_weights: None,
             edge_weighting: EdgeWeighting::Tiers,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             watchman: WatchmanMode::Auto,
             use_digests: false,
             event_format: EventFormat::None,
@@ -305,6 +311,10 @@ pub fn run_build_with_executor<E: Executor>(
 
     let mut ninja_log_updates: Vec<NinjaLogEntry> = Vec::new();
     let mut deps_updates: Vec<(String, i64, Vec<String>)> = Vec::new();
+    let state_dir = resolve_state_dir(&opts.base_dir, graph);
+    let mut deps_log = DepsLogAppender::new(state_dir.join(".ninja_deps"));
+    let mut last_checkpoint = Instant::now();
+    let mut db_writer: Option<thread::JoinHandle<()>> = None;
 
     while sched.remaining() > 0 && !interrupted() {
         sched.pressure = mem_monitor.sample();
@@ -652,6 +662,27 @@ pub fn run_build_with_executor<E: Executor>(
             });
             total = total.saturating_sub(restat_pruned);
 
+            if last_checkpoint.elapsed() >= opts.checkpoint_interval {
+                write_logs(
+                    &state_dir,
+                    &mut deps_log,
+                    &mut ninja_log_updates,
+                    &mut deps_updates,
+                );
+                hfs.export_to_db(graph, db, &sync_report);
+                if let Some(writer) = db_writer.take() {
+                    let _ = writer.join();
+                }
+                let encoded = db.encode();
+                let db_path = state_dir.join(".jonin_db");
+                db_writer = Some(thread::spawn(move || {
+                    if let Err(err) = BuildDb::write_encoded(&db_path, &encoded) {
+                        eprintln!("jonin: warning: writing {}: {err}", db_path.display());
+                    }
+                }));
+                last_checkpoint = Instant::now();
+            }
+
             if events.is_enabled() {
                 let outs: Vec<&str> = graph
                     .edge_all_outputs(edge)
@@ -740,20 +771,20 @@ pub fn run_build_with_executor<E: Executor>(
         println!("ninja: build stopped: {why}.");
     }
 
-    let state_dir = resolve_state_dir(&opts.base_dir, graph);
-    let log_path = state_dir.join(".ninja_log");
-    let deps_path = state_dir.join(".ninja_deps");
-    let written = std::fs::create_dir_all(&state_dir)
-        .map_err(|err| (&state_dir, err))
-        .and_then(|()| {
-            NinjaLog::append_entries_v7(&log_path, &ninja_log_updates)
-                .map_err(|err| (&log_path, err))
-        })
-        .and_then(|()| {
-            NinjaDepsLog::append_updates(&deps_path, &deps_updates).map_err(|err| (&deps_path, err))
-        });
-    if let Err((path, err)) = written {
-        eprintln!("jonin: warning: writing {}: {err}", path.display());
+    if let Some(writer) = db_writer.take() {
+        let _ = writer.join();
+    }
+    write_logs(
+        &state_dir,
+        &mut deps_log,
+        &mut ninja_log_updates,
+        &mut deps_updates,
+    );
+    if edges_run > 0 {
+        let log_path = state_dir.join(".ninja_log");
+        if let Err(err) = NinjaLog::recompact_if_bloated(&log_path) {
+            eprintln!("jonin: warning: writing {}: {err}", log_path.display());
+        }
     }
 
     if db_dirty {
@@ -771,6 +802,32 @@ pub fn run_build_with_executor<E: Executor>(
         plan_elapsed,
         build_elapsed: build_start.elapsed(),
     })
+}
+
+fn write_logs(
+    state_dir: &Path,
+    deps_log: &mut DepsLogAppender,
+    ninja_log_updates: &mut Vec<NinjaLogEntry>,
+    deps_updates: &mut Vec<(String, i64, Vec<String>)>,
+) {
+    let log_path = state_dir.join(".ninja_log");
+    let deps_path = state_dir.join(".ninja_deps");
+    let written = std::fs::create_dir_all(state_dir)
+        .map_err(|err| (state_dir, err))
+        .and_then(|()| {
+            NinjaLog::append_entries_v7(&log_path, ninja_log_updates)
+                .map_err(|err| (log_path.as_path(), err))
+        })
+        .and_then(|()| {
+            deps_log
+                .append(deps_updates)
+                .map_err(|err| (deps_path.as_path(), err))
+        });
+    if let Err((path, err)) = written {
+        eprintln!("jonin: warning: writing {}: {err}", path.display());
+    }
+    ninja_log_updates.clear();
+    deps_updates.clear();
 }
 
 /// Remove what an interrupted command may have half written: every output it changed, and
@@ -1266,6 +1323,58 @@ mod tests {
         fs::write(dir.join("a.txt"), b"v2 longer").expect("edit a.txt");
         let r3 = run_build(&mut graph, &mut db, &opts).expect("upstream build");
         assert_eq!((r3.failures, r3.edges_run), (0, 2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_saves_state_before_it_ends() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-checkpoint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+
+        let (copy_cmd, slow_cmd) = if cfg!(windows) {
+            (
+                "copy /y $in $out > nul",
+                "cmd /c \"ping -n 4 127.0.0.1 > nul & copy /y $in $out > nul\"",
+            )
+        } else {
+            ("cp $in $out", "sleep 3 && cp $in $out")
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nrule slow\n  command = {slow_cmd}\nbuild mid.txt: cp a.txt\nbuild out.txt: slow mid.txt\ndefault out.txt\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            checkpoint_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+
+        let db_path = dir.join(".jonin_db");
+        let saved_while_running = thread::scope(|scope| {
+            let build = scope.spawn(|| run_build(&mut graph, &mut db, &opts).expect("build"));
+            let mut saved = false;
+            while !build.is_finished() {
+                saved |= db_path.exists();
+                thread::sleep(Duration::from_millis(20));
+            }
+            let summary = build.join().expect("join");
+            assert_eq!((summary.failures, summary.edges_run), (0, 2));
+            saved
+        });
+        assert!(saved_while_running);
+        let saved = BuildDb::load_file(&db_path)
+            .expect("read")
+            .expect("present")
+            .expect("decode");
+        assert!(saved.get_record("mid.txt").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jonin_fs::stat_path;
+use jonin_fs::{digest_path, stat_path};
+use jonin_graph::canonicalize_path;
 use jonin_state::{parse_depfile, parse_msvc_show_includes};
 
 use crate::{ActionResult, ActionSpec, DepMode, Executor, TaskHandle};
@@ -166,7 +168,7 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
         cmd.env(k, v);
     }
 
-    let (exit_code, mut stdout, mut stderr, peak_rss_bytes) =
+    let (mut exit_code, mut stdout, mut stderr, peak_rss_bytes) =
         run_command_with_rss(&mut cmd, &spec.command, spec.is_console, job_raw);
 
     let mut discovered_deps = Vec::new();
@@ -185,8 +187,15 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
             } => {
                 let full = resolve_path(&spec.working_dir, depfile);
                 if let Ok(text) = fs::read_to_string(&full) {
-                    if let Ok(parsed) = parse_depfile(&text) {
-                        discovered_deps = parsed.inputs;
+                    match parse_depfile(&text) {
+                        Ok(parsed) => discovered_deps = parsed.inputs,
+                        Err(_) if text.trim().is_empty() => {}
+                        Err(err) => {
+                            exit_code = 1;
+                            stderr.extend_from_slice(
+                                format!("jonin: error: {depfile}: {err}\n").as_bytes(),
+                            );
+                        }
                     }
                     if !keep_depfile {
                         let _ = fs::remove_file(&full);
@@ -210,11 +219,23 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
         }
     }
 
+    for dep in &mut discovered_deps {
+        if let Cow::Owned(canon) = canonicalize_path(dep, spec.path_style) {
+            *dep = canon;
+        }
+        if let Some(states) = &spec.dep_states {
+            let _ = states.get_or_stat(dep);
+        }
+    }
+
     let mut output_states = Vec::with_capacity(spec.outputs.len());
     if exit_code == 0 {
         for &(nid, ref out_path) in &spec.outputs {
             let full = resolve_path(&spec.working_dir, out_path);
-            let st = stat_path(&full).unwrap_or_default();
+            let mut st = stat_path(&full).unwrap_or_default();
+            if spec.digest_outputs && st.exists {
+                st.digest = digest_path(&full).unwrap_or_default();
+            }
             output_states.push((nid, st));
         }
     }
@@ -600,7 +621,10 @@ fn resolve_path(working_dir: &Path, path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use jonin_graph::{EdgeId, NodeId, PoolId};
+    use std::sync::Arc;
+
+    use jonin_fs::HashFs;
+    use jonin_graph::{EdgeId, NodeId, PathStyle, PoolId};
 
     use super::*;
 
@@ -616,6 +640,7 @@ mod tests {
             "printf 'obj/a.o: src/a.c inc/a.h\\n' > obj/a.o.d && echo ok > obj/a.o"
         };
 
+        let dep_states = HashFs::new(dir.clone(), 0, true).extra_states();
         let mut exec = LocalExecutor::new();
         exec.submit(ActionSpec {
             edge: EdgeId(0),
@@ -632,6 +657,9 @@ mod tests {
             },
             restat: false,
             env_overrides: Vec::new(),
+            path_style: PathStyle::NATIVE,
+            digest_outputs: true,
+            dep_states: Some(Arc::clone(&dep_states)),
         })
         .expect("submit");
 
@@ -642,12 +670,64 @@ mod tests {
         assert_eq!(res.discovered_deps, vec!["src/a.c", "inc/a.h"]);
         assert_eq!(res.output_states.len(), 1);
         assert!(res.output_states[0].1.exists);
+        assert!(res.output_states[0].1.digest.is_some());
+        assert!(dep_states.get("src/a.c").is_some());
+        assert!(dep_states.get("inc/a.h").is_some());
         #[cfg(windows)]
         assert!(res.peak_rss_bytes > 0);
         assert!(!dir.join("obj/a.rsp").exists());
         assert!(!dir.join("obj/a.o.d").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn depfile_result(name: &str, depfile_content: &str) -> ActionResult {
+        let dir = std::env::temp_dir().join(format!("jonin-exec-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.d"), depfile_content).expect("write depfile");
+
+        let mut exec = LocalExecutor::new();
+        exec.submit(ActionSpec {
+            edge: EdgeId(0),
+            command: String::from("echo ok > a.o"),
+            working_dir: dir.clone(),
+            pool: PoolId::DEFAULT,
+            is_console: false,
+            outputs: vec![(NodeId(0), String::from("a.o"))],
+            rspfile: None,
+            keep_rsp: false,
+            dep_mode: DepMode::Gcc {
+                depfile: String::from("a.d"),
+                keep_depfile: false,
+            },
+            restat: false,
+            env_overrides: Vec::new(),
+            path_style: PathStyle::NATIVE,
+            digest_outputs: false,
+            dep_states: None,
+        })
+        .expect("submit");
+        let mut results = exec.poll_completed(None).expect("poll");
+        let _ = fs::remove_dir_all(&dir);
+        results.remove(0)
+    }
+
+    #[test]
+    fn local_executor_fails_an_edge_with_a_malformed_depfile() {
+        let res = depfile_result("bad-depfile", "a.o a.h\n");
+        assert_eq!(res.exit_code, 1);
+        assert_eq!(
+            String::from_utf8_lossy(&res.stderr),
+            "jonin: error: a.d: missing ':' in depfile\n"
+        );
+        assert_eq!(res.discovered_deps, Vec::<String>::new());
+    }
+
+    #[test]
+    fn local_executor_accepts_an_empty_depfile() {
+        let res = depfile_result("empty-depfile", "\n");
+        assert_eq!((res.exit_code, res.discovered_deps), (0, Vec::new()));
     }
 
     #[cfg(windows)]
@@ -668,6 +748,9 @@ mod tests {
             dep_mode: DepMode::None,
             restat: false,
             env_overrides: Vec::new(),
+            path_style: PathStyle::NATIVE,
+            digest_outputs: false,
+            dep_states: None,
         })
         .expect("submit");
 
@@ -701,6 +784,9 @@ mod tests {
             dep_mode: DepMode::Msvc { prefix: None },
             restat: false,
             env_overrides: Vec::new(),
+            path_style: PathStyle::NATIVE,
+            digest_outputs: false,
+            dep_states: None,
         })
         .expect("submit");
 
@@ -741,6 +827,9 @@ mod tests {
             dep_mode: DepMode::None,
             restat: false,
             env_overrides: Vec::new(),
+            path_style: PathStyle::NATIVE,
+            digest_outputs: false,
+            dep_states: None,
         })
         .expect("submit");
 

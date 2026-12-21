@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
-use jonin_fs::{stat_path, to_cached, FsView, HashFs, SyncReport, SyncScope, WatchmanMode};
+use jonin_fs::{
+    stat_path, to_cached, ExtraStates, FsView, HashFs, SyncReport, SyncScope, WatchmanMode,
+};
 use jonin_graph::{canonicalize_path, edge_flags, EdgeId, Graph, PoolId};
 use jonin_parse::parse_dyndep_file;
 use jonin_sched::{
@@ -324,7 +327,7 @@ pub fn run_build_with_executor<E: Executor>(
                 break;
             };
 
-            let spec = build_action_spec(graph, edge, opts, &child_env);
+            let spec = build_action_spec(graph, edge, opts, &child_env, hfs.extra_states());
             let cmd_for_fail = spec.command.clone();
             in_flight_cmds.insert(edge, spec.command.clone());
             in_flight_slots.insert(edge, slot);
@@ -532,11 +535,9 @@ pub fn run_build_with_executor<E: Executor>(
                 (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
             let non_order_inputs = &graph.edge_all_inputs(edge)[..explicit_and_implicit];
 
-            let mut canonical_deps = Vec::with_capacity(res.discovered_deps.len());
-            for dep in &res.discovered_deps {
-                let canon = canonicalize_path(dep, graph.path_style).into_owned();
-                let _ = hfs.stat_extra(&canon);
-                canonical_deps.push(canon);
+            let canonical_deps = res.discovered_deps;
+            for dep in &canonical_deps {
+                let _ = hfs.stat_extra(dep);
             }
 
             let mut hash_cmd = String::new();
@@ -954,6 +955,7 @@ fn build_action_spec(
     edge: EdgeId,
     opts: &RunOptions,
     env_overrides: &[(String, String)],
+    dep_states: Arc<ExtraStates>,
 ) -> ActionSpec {
     let mut command = String::new();
     graph.expand_edge_var(edge, "command", &mut command);
@@ -1011,6 +1013,9 @@ fn build_action_spec(
         dep_mode,
         restat,
         env_overrides: env_overrides.to_vec(),
+        path_style: graph.path_style,
+        digest_outputs: opts.use_digests,
+        dep_states: Some(dep_states),
     }
 }
 

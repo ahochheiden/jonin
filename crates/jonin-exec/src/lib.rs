@@ -4,8 +4,10 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use jonin_fs::FileState;
-use jonin_graph::{EdgeId, NodeId, PoolId};
+use std::sync::Arc;
+
+use jonin_fs::{ExtraStates, FileState};
+use jonin_graph::{EdgeId, NodeId, PathStyle, PoolId};
 
 pub use local::LocalExecutor;
 
@@ -38,6 +40,9 @@ pub struct ActionSpec {
     pub dep_mode: DepMode,
     pub restat: bool,
     pub env_overrides: Vec<(String, String)>,
+    pub path_style: PathStyle,
+    pub digest_outputs: bool,
+    pub dep_states: Option<Arc<ExtraStates>>,
 }
 
 #[derive(Debug, Clone)]

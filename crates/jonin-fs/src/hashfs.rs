@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use hashbrown::HashMap;
 use jonin_graph::{canonicalize_path, Graph, NodeId, PathStyle};
@@ -31,22 +32,60 @@ pub struct SyncScope<'a> {
     pub wanted_db_paths: &'a [DbPathId],
 }
 
+#[derive(Debug)]
+pub struct ExtraStates {
+    base_dir: PathBuf,
+    use_digests: bool,
+    states: RwLock<HashMap<String, FileState>>,
+}
+
+impl ExtraStates {
+    pub fn get(&self, path: &str) -> Option<FileState> {
+        self.states
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied()
+    }
+
+    pub fn get_or_stat(&self, path: &str) -> io::Result<FileState> {
+        if let Some(st) = self.get(path) {
+            return Ok(st);
+        }
+        let full = resolve_path(&self.base_dir, path);
+        let mut st = stat_path(&full)?;
+        if self.use_digests && st.exists {
+            st.digest = digest_path(&full)?;
+        }
+        Ok(*self
+            .states
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(path.to_owned())
+            .or_insert(st))
+    }
+}
+
 /// Flat `NodeId` and `DbPathId` indexed HashFS backed by optional Watchman deltas and parallel `stat`.
 pub struct HashFs {
     base_dir: PathBuf,
     node_states: Vec<Option<FileState>>,
     db_path_states: Vec<Option<FileState>>,
-    extra_states: HashMap<String, FileState>,
+    extra_states: Arc<ExtraStates>,
     use_digests: bool,
 }
 
 impl HashFs {
     pub fn new(base_dir: PathBuf, node_count: usize, use_digests: bool) -> Self {
         Self {
+            extra_states: Arc::new(ExtraStates {
+                base_dir: base_dir.clone(),
+                use_digests,
+                states: RwLock::new(HashMap::new()),
+            }),
             base_dir,
             node_states: vec![None; node_count],
             db_path_states: Vec::new(),
-            extra_states: HashMap::new(),
             use_digests,
         }
     }
@@ -73,20 +112,15 @@ impl HashFs {
         if let Some(id) = graph.find_node(path) {
             return self.node_state(id);
         }
-        self.extra_states.get(path).copied()
+        self.extra_states.get(path)
+    }
+
+    pub fn extra_states(&self) -> Arc<ExtraStates> {
+        Arc::clone(&self.extra_states)
     }
 
     pub fn stat_extra(&mut self, path: &str) -> io::Result<FileState> {
-        if let Some(&st) = self.extra_states.get(path) {
-            return Ok(st);
-        }
-        let full = resolve_path(&self.base_dir, path);
-        let mut st = stat_path(&full)?;
-        if self.use_digests && st.exists {
-            st.digest = digest_path(&full)?;
-        }
-        self.extra_states.insert(path.to_owned(), st);
-        Ok(st)
+        self.extra_states.get_or_stat(path)
     }
 
     /// Synchronize node states against disk using Watchman deltas across the build dir and
@@ -588,7 +622,12 @@ impl HashFs {
                 db.set_file_state_by_id(i as DbPathId, to_cached(st));
             }
         }
-        for (path, &st) in &self.extra_states {
+        let extra = self
+            .extra_states
+            .states
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (path, &st) in extra.iter() {
             db.set_file_state(path, to_cached(st));
         }
     }

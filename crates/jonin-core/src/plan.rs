@@ -3,6 +3,7 @@ use std::fmt;
 use jonin_fs::{to_cached, FileState, HashFs};
 use jonin_graph::{edge_flags, EdgeId, Graph, NodeId};
 use jonin_state::{compute_build_hash, ninja_command_hash, BuildDb, BuildHash, DbPathId};
+use rayon::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
@@ -111,24 +112,37 @@ pub fn compute_plan_for_edges(
     topo_edges: Vec<EdgeId>,
     collect_explanations: bool,
 ) -> Result<BuildPlan, PlanError> {
+    let self_reasons: Vec<Result<Option<String>, PlanError>> = topo_edges
+        .par_iter()
+        .map_init(String::new, |cmd_scratch, &edge| {
+            edge_self_dirty_reason(graph, fs, db, edge, collect_explanations, cmd_scratch)
+        })
+        .collect();
+
     let mut is_dirty = vec![false; graph.edge_count()];
     let mut dirty_edges = Vec::new();
     let mut explanations = Vec::new();
-    let mut cmd_scratch = String::new();
 
-    for &edge in &topo_edges {
-        let reason = check_edge_dirty(
-            graph,
-            fs,
-            db,
-            edge,
-            &is_dirty,
-            collect_explanations,
-            &mut cmd_scratch,
-        )?;
+    for (&edge, self_reason) in topo_edges.iter().zip(self_reasons) {
+        let self_reason = self_reason?;
+        let reason = dirty_input(graph, edge, &is_dirty)
+            .map(|input| {
+                if collect_explanations {
+                    let out = graph.edge_all_outputs(edge).first();
+                    format!(
+                        "output {}: input {} is dirty",
+                        out.map_or("", |&nid| graph.node_path(nid)),
+                        graph.node_path(input)
+                    )
+                } else {
+                    String::new()
+                }
+            })
+            .or(self_reason);
         if let Some(why) = reason {
             is_dirty[edge.0 as usize] = true;
             if !graph.is_phony_edge(edge) {
+                check_order_only_inputs(graph, fs, edge)?;
                 dirty_edges.push(edge);
             }
             if collect_explanations {
@@ -147,12 +161,24 @@ pub fn compute_plan_for_edges(
 /// Check whether `edge` is clean with respect to its current disk/HashFS inputs and DB record
 /// (ignoring upstream dirty flags, used for `restat = 1` pruning).
 pub fn is_edge_self_clean(graph: &Graph, fs: &HashFs, db: &BuildDb, edge: EdgeId) -> bool {
-    let empty = vec![false; graph.edge_count()];
     let mut cmd_scratch = String::new();
     matches!(
-        check_edge_dirty(graph, fs, db, edge, &empty, false, &mut cmd_scratch),
+        edge_self_dirty_reason(graph, fs, db, edge, false, &mut cmd_scratch),
         Ok(None)
     )
+}
+
+fn dirty_input(graph: &Graph, edge: EdgeId, is_dirty: &[bool]) -> Option<NodeId> {
+    let ei = edge.0 as usize;
+    let count = (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+    graph.edge_all_inputs(edge)[..count]
+        .iter()
+        .copied()
+        .find(|&node| {
+            graph
+                .node_in_edge(node)
+                .is_some_and(|in_edge| is_dirty[in_edge.0 as usize])
+        })
 }
 
 fn resolve_targets(graph: &Graph, requested: &[String]) -> Result<Vec<NodeId>, PlanError> {
@@ -239,28 +265,11 @@ fn collect_wanted_edges(graph: &Graph, roots: &[NodeId]) -> Result<Vec<EdgeId>, 
     Ok(order)
 }
 
-fn check_edge_dirty(
+fn edge_self_dirty_reason(
     graph: &Graph,
     fs: &HashFs,
     db: &BuildDb,
     edge: EdgeId,
-    is_dirty: &[bool],
-    explain: bool,
-    cmd_scratch: &mut String,
-) -> Result<Option<String>, PlanError> {
-    let reason = edge_dirty_reason(graph, fs, db, edge, is_dirty, explain, cmd_scratch)?;
-    if reason.is_some() && !graph.is_phony_edge(edge) {
-        check_order_only_inputs(graph, fs, edge)?;
-    }
-    Ok(reason)
-}
-
-fn edge_dirty_reason(
-    graph: &Graph,
-    fs: &HashFs,
-    db: &BuildDb,
-    edge: EdgeId,
-    is_dirty: &[bool],
     explain: bool,
     cmd_scratch: &mut String,
 ) -> Result<Option<String>, PlanError> {
@@ -277,10 +286,7 @@ fn edge_dirty_reason(
     let mut dirty_input_path: Option<&str> = None;
 
     for &in_node in non_order_inputs {
-        if let Some(in_edge) = graph.node_in_edge(in_node) {
-            if is_dirty[in_edge.0 as usize] && dirty_input_path.is_none() {
-                dirty_input_path = Some(graph.node_path(in_node));
-            }
+        if graph.node_in_edge(in_node).is_some() {
             if let Some(st) = fs.node_state(in_node) {
                 if st.exists && st.mtime_nanos > max_input_mtime {
                     max_input_mtime = st.mtime_nanos;

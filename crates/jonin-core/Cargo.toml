@@ -13,6 +13,7 @@ workspace = true
 jonin-exec = { workspace = true }
 jonin-fs = { workspace = true }
 jonin-graph = { workspace = true }
+rayon = { workspace = true }
 jonin-parse = { workspace = true }
 jonin-sched = { workspace = true }
 jonin-state = { workspace = true }

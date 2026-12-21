@@ -278,6 +278,7 @@ dependencies = [
  "jonin-parse",
  "jonin-sched",
  "jonin-state",
+ "rayon",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 
 use jonin_graph::{EdgeId, Graph, PoolId};
 
@@ -38,6 +38,7 @@ pub struct ReadyScheduler {
     in_degree: Vec<u32>,
     had_changed_input: Vec<bool>,
     is_dirty: Vec<bool>,
+    passthrough: Vec<bool>,
     remaining_dirty: usize,
     total_active: usize,
 }
@@ -52,15 +53,37 @@ impl ReadyScheduler {
             is_dirty[e.0 as usize] = true;
         }
 
+        let mut passthrough = vec![false; edge_count];
+        let mut tracked = dirty_edges.to_vec();
+        let mut next = 0;
+        while let Some(&edge) = tracked.get(next) {
+            next += 1;
+            for &out_node in graph.edge_all_outputs(edge) {
+                for &dep in graph.node_out_edges(out_node) {
+                    let di = dep.0 as usize;
+                    if graph.is_phony_edge(dep) && !is_dirty[di] {
+                        is_dirty[di] = true;
+                        passthrough[di] = true;
+                        tracked.push(dep);
+                    }
+                }
+            }
+        }
+
         let mut in_degree = vec![0u32; edge_count];
+        let mut deps = Vec::new();
+        for &edge in &tracked {
+            tracked_dependents(graph, edge, &is_dirty, &mut deps);
+            for dep in &deps {
+                in_degree[dep.0 as usize] += 1;
+            }
+        }
+
         let had_changed_input = vec![false; edge_count];
         let mut pool_ready = vec![BinaryHeap::new(); pool_count];
 
         for &edge in dirty_edges {
-            let mut deps = 0u32;
-            visit_direct_dirty_producers(graph, edge, &is_dirty, &mut |_| deps += 1);
-            in_degree[edge.0 as usize] = deps;
-            if deps == 0 {
+            if in_degree[edge.0 as usize] == 0 {
                 let pool = graph.edge_pool[edge.0 as usize].0 as usize;
                 pool_ready[pool].push(ReadyEntry {
                     weight: graph.edge_weight[edge.0 as usize],
@@ -84,6 +107,7 @@ impl ReadyScheduler {
             in_degree,
             had_changed_input,
             is_dirty,
+            passthrough,
             remaining_dirty: dirty_edges.len(),
             total_active: 0,
         }
@@ -215,64 +239,59 @@ impl ReadyScheduler {
     /// Mark `edge` finished, release its pool slot, and enqueue newly unblocked dependents.
     pub fn mark_finished(&mut self, graph: &Graph, edge: EdgeId) {
         self.release_active(graph, edge);
-
-        visit_direct_dirty_dependents(graph, edge, &self.is_dirty, &mut |dep_edge| {
-            let di = dep_edge.0 as usize;
-            debug_assert!(self.in_degree[di] > 0);
-            self.had_changed_input[di] = true;
-            self.in_degree[di] -= 1;
-            if self.in_degree[di] == 0 {
-                let dep_pool = graph.edge_pool[di].0 as usize;
-                self.pool_ready[dep_pool].push(ReadyEntry {
-                    weight: graph.edge_weight[di],
-                    order: Reverse(dep_edge.0),
-                    edge: dep_edge,
-                });
-            }
-        });
+        self.release_dependents(graph, edge, true, |_| false);
     }
 
     /// Mark a `restat = 1` edge finished whose outputs did not change, pruning any
     /// unblocked dependents that have no other changed inputs and satisfy `is_clean`.
-    pub fn mark_finished_unchanged<F>(
+    pub fn mark_finished_unchanged<F>(&mut self, graph: &Graph, edge: EdgeId, is_clean: F) -> usize
+    where
+        F: FnMut(EdgeId) -> bool,
+    {
+        self.release_active(graph, edge);
+        self.release_dependents(graph, edge, false, is_clean)
+    }
+
+    fn release_dependents<F>(
         &mut self,
         graph: &Graph,
         edge: EdgeId,
+        changed: bool,
         mut is_clean: F,
     ) -> usize
     where
         F: FnMut(EdgeId) -> bool,
     {
-        self.release_active(graph, edge);
-
         let mut pruned = 0usize;
-        let mut queue = vec![edge];
-        while let Some(cur) = queue.pop() {
-            let mut deps = Vec::new();
-            visit_direct_dirty_dependents(graph, cur, &self.is_dirty, &mut |dep_edge| {
-                deps.push(dep_edge);
-            });
-            for dep_edge in deps {
-                let di = dep_edge.0 as usize;
-                if !self.is_dirty[di] {
-                    continue;
+        let mut queue = vec![(edge, changed)];
+        let mut deps = Vec::new();
+        while let Some((cur, changed)) = queue.pop() {
+            tracked_dependents(graph, cur, &self.is_dirty, &mut deps);
+            for &dep in &deps {
+                let di = dep.0 as usize;
+                if changed {
+                    self.had_changed_input[di] = true;
                 }
                 debug_assert!(self.in_degree[di] > 0);
                 self.in_degree[di] -= 1;
-                if self.in_degree[di] == 0 {
-                    if !self.had_changed_input[di] && is_clean(dep_edge) {
-                        self.is_dirty[di] = false;
-                        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
-                        pruned += 1;
-                        queue.push(dep_edge);
-                    } else {
-                        let dep_pool = graph.edge_pool[di].0 as usize;
-                        self.pool_ready[dep_pool].push(ReadyEntry {
-                            weight: graph.edge_weight[di],
-                            order: Reverse(dep_edge.0),
-                            edge: dep_edge,
-                        });
-                    }
+                if self.in_degree[di] > 0 {
+                    continue;
+                }
+                if self.passthrough[di] {
+                    self.is_dirty[di] = false;
+                    queue.push((dep, self.had_changed_input[di]));
+                } else if !self.had_changed_input[di] && is_clean(dep) {
+                    self.is_dirty[di] = false;
+                    self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
+                    pruned += 1;
+                    queue.push((dep, false));
+                } else {
+                    let dep_pool = graph.edge_pool[di].0 as usize;
+                    self.pool_ready[dep_pool].push(ReadyEntry {
+                        weight: graph.edge_weight[di],
+                        order: Reverse(dep.0),
+                        edge: dep,
+                    });
                 }
             }
         }
@@ -283,19 +302,17 @@ impl ReadyScheduler {
     pub fn mark_failed(&mut self, graph: &Graph, edge: EdgeId) {
         self.release_active(graph, edge);
 
-        let mut prune_stack = vec![edge];
-        while let Some(cur) = prune_stack.pop() {
-            let mut next = Vec::new();
-            visit_direct_dirty_dependents(graph, cur, &self.is_dirty, &mut |dep_edge| {
-                next.push(dep_edge);
-            });
-            for dep in next {
+        let mut stack = vec![edge];
+        let mut deps = Vec::new();
+        while let Some(cur) = stack.pop() {
+            tracked_dependents(graph, cur, &self.is_dirty, &mut deps);
+            for &dep in &deps {
                 let di = dep.0 as usize;
-                if self.is_dirty[di] {
-                    self.is_dirty[di] = false;
+                self.is_dirty[di] = false;
+                if !self.passthrough[di] {
                     self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
-                    prune_stack.push(dep);
                 }
+                stack.push(dep);
             }
         }
     }
@@ -305,71 +322,25 @@ impl ReadyScheduler {
     }
 }
 
-fn visit_direct_dirty_producers(
-    graph: &Graph,
-    edge: EdgeId,
-    is_dirty: &[bool],
-    cb: &mut impl FnMut(EdgeId),
-) {
-    let mut stack = Vec::new();
-    let mut seen = HashSet::new();
-    for &n in graph
-        .edge_all_inputs(edge)
-        .iter()
-        .chain(graph.edge_validations(edge).iter())
-    {
-        if let Some(prod) = graph.node_in_edge(n) {
-            stack.push(prod);
-        }
-    }
-    while let Some(prod) = stack.pop() {
-        if !seen.insert(prod) {
-            continue;
-        }
-        if graph.is_phony_edge(prod) {
-            for &n in graph
-                .edge_all_inputs(prod)
-                .iter()
-                .chain(graph.edge_validations(prod).iter())
-            {
-                if let Some(up) = graph.node_in_edge(n) {
-                    stack.push(up);
-                }
-            }
-        } else if is_dirty[prod.0 as usize] {
-            cb(prod);
-        }
-    }
-}
-
-fn visit_direct_dirty_dependents(
-    graph: &Graph,
-    edge: EdgeId,
-    is_dirty: &[bool],
-    cb: &mut impl FnMut(EdgeId),
-) {
-    let mut stack = Vec::new();
-    let mut seen = HashSet::new();
+fn tracked_dependents(graph: &Graph, edge: EdgeId, is_dirty: &[bool], out: &mut Vec<EdgeId>) {
+    out.clear();
     for &out_node in graph.edge_all_outputs(edge) {
-        stack.extend_from_slice(graph.node_out_edges(out_node));
+        out.extend(
+            graph
+                .node_out_edges(out_node)
+                .iter()
+                .filter(|dep| is_dirty[dep.0 as usize]),
+        );
     }
-    while let Some(dep) = stack.pop() {
-        if !seen.insert(dep) {
-            continue;
-        }
-        if graph.is_phony_edge(dep) {
-            for &out_node in graph.edge_all_outputs(dep) {
-                stack.extend_from_slice(graph.node_out_edges(out_node));
-            }
-        } else if is_dirty[dep.0 as usize] {
-            cb(dep);
-        }
-    }
+    out.sort_unstable();
+    out.dedup();
 }
 
 #[cfg(test)]
 mod tests {
-    use jonin_graph::{BindingRange, EdgeSpec, GraphBuilder, PathStyle, RuleId, ScopeId};
+    use jonin_graph::{
+        edge_flags, BindingRange, EdgeSpec, GraphBuilder, PathStyle, RuleId, ScopeId,
+    };
 
     use super::*;
 
@@ -435,7 +406,11 @@ mod tests {
                 rule,
                 scope: ScopeId::ROOT,
                 pool: PoolId::DEFAULT,
-                flags: 0,
+                flags: if rule == RuleId::PHONY {
+                    edge_flags::PHONY
+                } else {
+                    0
+                },
                 bindings: BindingRange::EMPTY,
                 explicit_inputs: inputs,
                 implicit_inputs: &[],
@@ -458,6 +433,71 @@ mod tests {
         assert_eq!(sched.pop_next(), Some(consume));
         sched.mark_finished(&graph, consume);
         assert_eq!(sched.remaining(), 0);
+    }
+
+    fn phony_chain_graph() -> (Graph, EdgeId, EdgeId, EdgeId) {
+        let mut b = GraphBuilder::new(PathStyle::Posix);
+        let r = b
+            .add_rule(String::from("r"), BindingRange::EMPTY)
+            .expect("rule");
+        let generated = b.intern_node("generated");
+        let alias1 = b.intern_node("alias1");
+        let alias2 = b.intern_node("alias2");
+        let top = b.intern_node("top");
+        let other = b.intern_node("other");
+        let mut add = |rule, inputs: &[_], outputs: &[_]| {
+            b.add_edge(EdgeSpec {
+                rule,
+                scope: ScopeId::ROOT,
+                pool: PoolId::DEFAULT,
+                flags: if rule == RuleId::PHONY {
+                    edge_flags::PHONY
+                } else {
+                    0
+                },
+                bindings: BindingRange::EMPTY,
+                explicit_inputs: inputs,
+                implicit_inputs: &[],
+                order_only_inputs: &[],
+                explicit_outputs: outputs,
+                implicit_outputs: &[],
+                validations: &[],
+            })
+            .expect("edge")
+        };
+        let generate = add(r, &[], &[generated]);
+        add(RuleId::PHONY, &[generated], &[alias1]);
+        add(RuleId::PHONY, &[alias1], &[alias2]);
+        let consume = add(r, &[alias2], &[top]);
+        let direct = add(r, &[generated], &[other]);
+        (b.finish(), generate, consume, direct)
+    }
+
+    #[test]
+    fn scheduler_prunes_through_phony_chain_when_output_is_unchanged() {
+        let (graph, generate, consume, direct) = phony_chain_graph();
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[generate, consume, direct]);
+        assert_eq!(sched.pop_next(), Some(generate));
+        assert_eq!(sched.pop_next(), None);
+        assert_eq!(
+            sched.mark_finished_unchanged(&graph, generate, |edge| edge == consume),
+            1
+        );
+        assert_eq!(sched.pop_next(), Some(direct));
+        assert_eq!(sched.pop_next(), None);
+        sched.mark_finished(&graph, direct);
+        assert_eq!(sched.remaining(), 0);
+    }
+
+    #[test]
+    fn scheduler_drops_dependents_behind_phony_chain_on_failure() {
+        let (graph, generate, consume, direct) = phony_chain_graph();
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[generate, consume, direct]);
+        assert_eq!(sched.pop_next(), Some(generate));
+        sched.mark_failed(&graph, generate);
+        assert_eq!(sched.pop_next(), None);
+        assert_eq!(sched.remaining(), 0);
+        assert_eq!(sched.active_count(), 0);
     }
 
     #[test]

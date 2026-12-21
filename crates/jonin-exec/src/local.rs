@@ -18,6 +18,8 @@ pub struct LocalExecutor {
     in_flight: usize,
     tx: Sender<ActionResult>,
     rx: Receiver<ActionResult>,
+    #[cfg(windows)]
+    job: Option<WinJobObject>,
 }
 
 impl Default for LocalExecutor {
@@ -34,11 +36,26 @@ impl LocalExecutor {
             in_flight: 0,
             tx,
             rx,
+            #[cfg(windows)]
+            job: WinJobObject::new(
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            ),
         }
     }
 
     pub fn in_flight(&self) -> usize {
         self.in_flight
+    }
+
+    fn job_raw(&self) -> usize {
+        #[cfg(windows)]
+        {
+            self.job.as_ref().map_or(0, |j| j.raw)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
     }
 }
 
@@ -47,9 +64,10 @@ impl Executor for LocalExecutor {
         let handle = TaskHandle(self.next_id);
         self.next_id += 1;
         self.in_flight += 1;
+        let job_raw = self.job_raw();
 
         if action.is_console {
-            let result = execute_one(&action);
+            let result = execute_one(&action, job_raw);
             let _ = self.tx.send(result);
             return Ok(handle);
         }
@@ -58,7 +76,7 @@ impl Executor for LocalExecutor {
         thread::Builder::new()
             .name(format!("jonin-exec-{}", handle.0))
             .spawn(move || {
-                let result = execute_one(&action);
+                let result = execute_one(&action, job_raw);
                 let _ = tx.send(result);
             })?;
 
@@ -109,7 +127,7 @@ impl Executor for LocalExecutor {
     }
 }
 
-fn execute_one(spec: &ActionSpec) -> ActionResult {
+fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
     let start = Instant::now();
 
     for (_, out_path) in &spec.outputs {
@@ -147,33 +165,8 @@ fn execute_one(spec: &ActionSpec) -> ActionResult {
         cmd.env(k, v);
     }
 
-    let (exit_code, mut combined_output) = if spec.is_console {
-        cmd.stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        match cmd.status() {
-            Ok(status) => (status.code().unwrap_or(1), Vec::new()),
-            Err(err) => (
-                1,
-                format!("failed to spawn command '{}': {err}\n", spec.command).into_bytes(),
-            ),
-        }
-    } else {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        match cmd.output() {
-            Ok(out) => {
-                let mut merged = out.stdout;
-                merged.extend_from_slice(&out.stderr);
-                (out.status.code().unwrap_or(1), merged)
-            }
-            Err(err) => (
-                1,
-                format!("failed to spawn command '{}': {err}\n", spec.command).into_bytes(),
-            ),
-        }
-    };
+    let (exit_code, mut combined_output, peak_rss_bytes) =
+        run_command_with_rss(&mut cmd, &spec.command, spec.is_console, job_raw);
 
     let mut discovered_deps = Vec::new();
     if exit_code == 0 {
@@ -224,8 +217,297 @@ fn execute_one(spec: &ActionSpec) -> ActionResult {
         discovered_deps,
         output_states,
         duration: start.elapsed(),
-        peak_rss_bytes: 0,
+        peak_rss_bytes,
     }
+}
+
+fn run_command_with_rss(
+    cmd: &mut Command,
+    command_text: &str,
+    is_console: bool,
+    job_raw: usize,
+) -> (i32, Vec<u8>, u64) {
+    if is_console {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                1,
+                format!("failed to spawn command '{command_text}': {err}\n").into_bytes(),
+                0,
+            );
+        }
+    };
+
+    #[cfg(windows)]
+    let edge_job = {
+        assign_child_to_job(job_raw, &child);
+        let edge_job = WinJobObject::new(0);
+        if let Some(job) = &edge_job {
+            assign_child_to_job(job.raw, &child);
+        }
+        edge_job
+    };
+    #[cfg(not(windows))]
+    let _ = job_raw;
+
+    let combined = if is_console {
+        Vec::new()
+    } else {
+        use std::io::Read as _;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let (out_bytes, err_bytes) = thread::scope(|s| {
+            let err_handle = s.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = stderr {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let mut out_buf = Vec::new();
+            if let Some(ref mut r) = stdout {
+                let _ = r.read_to_end(&mut out_buf);
+            }
+            let err_buf = err_handle.join().unwrap_or_default();
+            (out_buf, err_buf)
+        });
+        let mut merged = out_bytes;
+        merged.extend_from_slice(&err_bytes);
+        merged
+    };
+
+    let exit_code = match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            return (
+                1,
+                format!("failed to wait on command '{command_text}': {err}\n").into_bytes(),
+                0,
+            );
+        }
+    };
+    #[cfg(windows)]
+    let peak_rss = edge_job
+        .map(|job| job.peak_memory())
+        .filter(|&peak| peak > 0)
+        .unwrap_or_else(|| query_child_peak_rss(&child));
+    #[cfg(not(windows))]
+    let peak_rss = query_child_peak_rss(&child);
+    (exit_code, combined, peak_rss)
+}
+
+#[cfg(windows)]
+struct WinJobObject {
+    raw: usize,
+}
+
+#[cfg(windows)]
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+#[cfg(windows)]
+const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+#[cfg(windows)]
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic: JobObjectBasicLimitInformation,
+    io_counters: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+impl WinJobObject {
+    fn new(limit_flags: u32) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+
+        extern "system" {
+            fn CreateJobObjectW(security_attrs: *mut c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                info_class: u32,
+                info: *const c_void,
+                info_len: u32,
+            ) -> i32;
+        }
+
+        // SAFETY: creating an unnamed Job Object has no preconditions.
+        let handle = unsafe { CreateJobObjectW(null_mut(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = Self {
+            raw: handle as usize,
+        };
+        if limit_flags != 0 {
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic.limit_flags = limit_flags;
+            // SAFETY: `handle` is a live Job Object and `info` is passed with its exact size.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+        }
+        Some(job)
+    }
+
+    fn peak_memory(&self) -> u64 {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+
+        extern "system" {
+            fn QueryInformationJobObject(
+                job: *mut c_void,
+                info_class: u32,
+                info: *mut c_void,
+                info_len: u32,
+                return_len: *mut u32,
+            ) -> i32;
+        }
+
+        let mut info = JobObjectExtendedLimitInformation::default();
+        // SAFETY: `self.raw` is a live Job Object and `info` is passed with its exact size.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.raw as *mut c_void,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw mut info).cast::<c_void>(),
+                size_of::<JobObjectExtendedLimitInformation>() as u32,
+                null_mut(),
+            )
+        };
+        if ok != 0 {
+            info.peak_job_memory_used as u64
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        extern "system" {
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        if self.raw != 0 {
+            // SAFETY: `self.raw` is a valid owned Job Object handle created in `create()`.
+            unsafe {
+                let _ = CloseHandle(self.raw as *mut c_void);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn assign_child_to_job(job_raw: usize, child: &std::process::Child) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    extern "system" {
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    if job_raw != 0 {
+        // SAFETY: both `job_raw` and `child.as_raw_handle()` are valid live Windows handles.
+        unsafe {
+            let _ = AssignProcessToJobObject(job_raw as *mut c_void, child.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_child_peak_rss(child: &std::process::Child) -> u64 {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCounters {
+        cb: size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: `child.as_raw_handle()` is a valid live Windows process handle until `child` drops,
+    // and `counters` is initialized with its exact byte size in `cb`.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            child.as_raw_handle(),
+            &raw mut counters,
+            size_of::<ProcessMemoryCounters>() as u32,
+        )
+    };
+    if ok != 0 {
+        counters.peak_working_set_size as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn query_child_peak_rss(_child: &std::process::Child) -> u64 {
+    0
 }
 
 #[cfg(windows)]
@@ -351,10 +633,38 @@ mod tests {
         assert_eq!(res.discovered_deps, vec!["src/a.c", "inc/a.h"]);
         assert_eq!(res.output_states.len(), 1);
         assert!(res.output_states[0].1.exists);
+        #[cfg(windows)]
+        assert!(res.peak_rss_bytes > 0);
         assert!(!dir.join("obj/a.rsp").exists());
         assert!(!dir.join("obj/a.o.d").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn executor_peak_memory_covers_grandchild_process() {
+        let mut exec = LocalExecutor::new();
+        exec.submit(ActionSpec {
+            edge: EdgeId(0),
+            command: String::from(
+                "cmd /c powershell -NoProfile -Command \"$b = New-Object byte[] 268435456\"",
+            ),
+            working_dir: std::env::temp_dir(),
+            pool: PoolId::DEFAULT,
+            is_console: false,
+            outputs: Vec::new(),
+            rspfile: None,
+            keep_rsp: false,
+            dep_mode: DepMode::None,
+            restat: false,
+            env_overrides: Vec::new(),
+        })
+        .expect("submit");
+
+        let results = exec.poll_completed(None).expect("poll");
+        assert_eq!(results[0].exit_code, 0);
+        assert!(results[0].peak_rss_bytes >= 268_435_456);
     }
 
     #[test]

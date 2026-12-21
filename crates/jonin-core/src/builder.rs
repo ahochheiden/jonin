@@ -18,7 +18,8 @@ use jonin_state::{
 
 use crate::interrupt::interrupted;
 use crate::plan::{
-    compute_plan, digested_outputs, expand_hash_command, phony_alias_inputs, BuildPlan, PlanError,
+    compute_plan, digested_outputs, expand_hash_command, is_edge_self_clean, phony_alias_inputs,
+    BuildPlan, PlanError,
 };
 
 #[derive(Debug, Clone)]
@@ -212,7 +213,7 @@ pub fn run_build_with_executor<E: Executor>(
     );
 
     let mut sched = ReadyScheduler::from_dirty_edges(graph, &plan.dirty_edges);
-    let total = plan.dirty_edges.len();
+    let mut total = plan.dirty_edges.len();
     let max_failures = if opts.keep_going == 0 {
         usize::MAX
     } else {
@@ -357,10 +358,26 @@ pub fn run_build_with_executor<E: Executor>(
             let start_ms = end_ms.saturating_sub(dur_ms);
             let cmd_hash = ninja_command_hash(&hash_cmd);
 
+            let is_restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
+            let mut outputs_unchanged = is_restat && !res.output_states.is_empty();
             let mut primary_out_mtime = 0i64;
             for (idx, &(nid, raw_st)) in res.output_states.iter().enumerate() {
                 let out_path = graph.node_path(nid);
+                let prev_st = hfs.node_state(nid);
                 let st = hfs.update_node_state(nid, out_path, raw_st);
+                if outputs_unchanged {
+                    let same = prev_st.is_some_and(|old| {
+                        old.exists
+                            && st.exists
+                            && ((old.mtime_nanos == st.mtime_nanos && old.size == st.size)
+                                || (opts.use_digests
+                                    && old.digest.is_some()
+                                    && old.digest == st.digest))
+                    });
+                    if !same {
+                        outputs_unchanged = false;
+                    }
+                }
                 if idx == 0 {
                     primary_out_mtime = st.mtime_nanos;
                 }
@@ -416,7 +433,14 @@ pub fn run_build_with_executor<E: Executor>(
                 );
             }
 
-            sched.mark_finished(graph, edge);
+            if outputs_unchanged {
+                let pruned = sched.mark_finished_unchanged(graph, edge, |dep| {
+                    is_edge_self_clean(graph, &hfs, db, dep)
+                });
+                total = total.saturating_sub(pruned);
+            } else {
+                sched.mark_finished(graph, edge);
+            }
         }
     }
 
@@ -1049,6 +1073,50 @@ mod tests {
         assert_eq!(summary.plan.dirty_edges.len(), 2);
         assert_eq!(graph.edge_weight[0], 1);
         assert_eq!(graph.edge_weight[1], 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_restat_prunes_downstream_when_output_unchanged() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-restat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("in.txt"), b"v1").expect("write in.txt");
+
+        let gen_cmd = if cfg!(windows) {
+            "if not exist $out echo fixed > $out"
+        } else {
+            "test -f $out || echo fixed > $out"
+        };
+        let copy_cmd = if cfg!(windows) {
+            "copy /y $in $out > nul"
+        } else {
+            "cp $in $out"
+        };
+        let manifest = format!(
+            "rule gen\n  command = {gen_cmd}\n  restat = 1\nrule cp\n  command = {copy_cmd}\nbuild mid.txt: gen in.txt\nbuild final.txt: cp mid.txt\ndefault final.txt\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("initial build");
+        assert_eq!(r1.failures, 0);
+        assert_eq!(r1.edges_run, 2);
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("in.txt"), b"v2").expect("edit in.txt");
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("restat build");
+        assert_eq!(r2.failures, 0);
+        assert_eq!(r2.edges_run, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

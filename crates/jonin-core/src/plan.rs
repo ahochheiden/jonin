@@ -85,6 +85,17 @@ pub fn compute_plan(
     })
 }
 
+/// Check whether `edge` is clean with respect to its current disk/HashFS inputs and DB record
+/// (ignoring upstream dirty flags, used for `restat = 1` pruning).
+pub fn is_edge_self_clean(graph: &Graph, fs: &HashFs, db: &BuildDb, edge: EdgeId) -> bool {
+    let empty = vec![false; graph.edge_count()];
+    let mut cmd_scratch = String::new();
+    matches!(
+        check_edge_dirty(graph, fs, db, edge, &empty, false, &mut cmd_scratch),
+        Ok(None)
+    )
+}
+
 fn resolve_targets(graph: &Graph, requested: &[String]) -> Result<Vec<NodeId>, PlanError> {
     if !requested.is_empty() {
         let mut nodes = Vec::with_capacity(requested.len());

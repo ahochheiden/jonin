@@ -33,6 +33,7 @@ pub struct ReadyScheduler {
     pool_active: Vec<u32>,
     pool_ready: Vec<BinaryHeap<ReadyEntry>>,
     in_degree: Vec<u32>,
+    had_changed_input: Vec<bool>,
     is_dirty: Vec<bool>,
     remaining_dirty: usize,
     total_active: usize,
@@ -49,6 +50,7 @@ impl ReadyScheduler {
         }
 
         let mut in_degree = vec![0u32; edge_count];
+        let had_changed_input = vec![false; edge_count];
         let mut pool_ready = vec![BinaryHeap::new(); pool_count];
 
         for &edge in dirty_edges {
@@ -74,6 +76,7 @@ impl ReadyScheduler {
             pool_active,
             pool_ready,
             in_degree,
+            had_changed_input,
             is_dirty,
             remaining_dirty: dirty_edges.len(),
             total_active: 0,
@@ -139,6 +142,7 @@ impl ReadyScheduler {
         visit_direct_dirty_dependents(graph, edge, &self.is_dirty, &mut |dep_edge| {
             let di = dep_edge.0 as usize;
             debug_assert!(self.in_degree[di] > 0);
+            self.had_changed_input[di] = true;
             self.in_degree[di] -= 1;
             if self.in_degree[di] == 0 {
                 let dep_pool = graph.edge_pool[di].0 as usize;
@@ -149,6 +153,58 @@ impl ReadyScheduler {
                 });
             }
         });
+    }
+
+    /// Mark a `restat = 1` edge finished whose outputs did not change, pruning any
+    /// unblocked dependents that have no other changed inputs and satisfy `is_clean`.
+    pub fn mark_finished_unchanged<F>(
+        &mut self,
+        graph: &Graph,
+        edge: EdgeId,
+        mut is_clean: F,
+    ) -> usize
+    where
+        F: FnMut(EdgeId) -> bool,
+    {
+        let pool_idx = graph.edge_pool[edge.0 as usize].0 as usize;
+        debug_assert!(self.pool_active[pool_idx] > 0);
+        self.pool_active[pool_idx] -= 1;
+        self.total_active -= 1;
+        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
+        self.is_dirty[edge.0 as usize] = false;
+
+        let mut pruned = 0usize;
+        let mut queue = vec![edge];
+        while let Some(cur) = queue.pop() {
+            let mut deps = Vec::new();
+            visit_direct_dirty_dependents(graph, cur, &self.is_dirty, &mut |dep_edge| {
+                deps.push(dep_edge);
+            });
+            for dep_edge in deps {
+                let di = dep_edge.0 as usize;
+                if !self.is_dirty[di] {
+                    continue;
+                }
+                debug_assert!(self.in_degree[di] > 0);
+                self.in_degree[di] -= 1;
+                if self.in_degree[di] == 0 {
+                    if !self.had_changed_input[di] && is_clean(dep_edge) {
+                        self.is_dirty[di] = false;
+                        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
+                        pruned += 1;
+                        queue.push(dep_edge);
+                    } else {
+                        let dep_pool = graph.edge_pool[di].0 as usize;
+                        self.pool_ready[dep_pool].push(ReadyEntry {
+                            weight: graph.edge_weight[di],
+                            order: Reverse(dep_edge.0),
+                            edge: dep_edge,
+                        });
+                    }
+                }
+            }
+        }
+        pruned
     }
 
     /// Mark `edge` failed, release its pool slot, and prune transitive dirty dependents.

@@ -2,7 +2,7 @@ use std::fmt;
 
 use jonin_fs::{to_cached, FileState, HashFs};
 use jonin_graph::{edge_flags, EdgeId, Graph, NodeId};
-use jonin_state::{compute_build_hash, ninja_command_hash, BuildDb, BuildHash};
+use jonin_state::{compute_build_hash, ninja_command_hash, BuildDb, BuildHash, DbPathId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
@@ -41,6 +41,56 @@ pub struct BuildPlan {
     pub explanations: Vec<DirtyReason>,
 }
 
+/// Resolve requested targets (or defaults/roots), detect cycles, and return edges in topological order.
+pub fn collect_wanted_subgraph(
+    graph: &Graph,
+    requested_targets: &[String],
+) -> Result<Vec<EdgeId>, PlanError> {
+    let target_nodes = resolve_targets(graph, requested_targets)?;
+    collect_wanted_edges(graph, &target_nodes)
+}
+
+/// Collect the deduplicated graph nodes and discovered DB dep path IDs referenced by `wanted_edges`.
+pub fn collect_sync_scope(
+    graph: &Graph,
+    db: &BuildDb,
+    wanted_edges: &[EdgeId],
+) -> (Vec<NodeId>, Vec<DbPathId>) {
+    let mut node_seen = vec![false; graph.node_count()];
+    let mut dep_seen = vec![false; db.path_count()];
+    let mut wanted_nodes = Vec::new();
+    let mut wanted_db_paths = Vec::new();
+
+    for &edge in wanted_edges {
+        for &nid in graph.edge_all_inputs(edge) {
+            if !node_seen[nid.0 as usize] {
+                node_seen[nid.0 as usize] = true;
+                wanted_nodes.push(nid);
+            }
+        }
+        let outputs = graph.edge_all_outputs(edge);
+        for &nid in outputs {
+            if !node_seen[nid.0 as usize] {
+                node_seen[nid.0 as usize] = true;
+                wanted_nodes.push(nid);
+            }
+        }
+        if let Some(&primary) = outputs.first() {
+            if let Some(rec) = db.get_record(graph.node_path(primary)) {
+                for &dep_id in db.record_dep_ids(rec) {
+                    let idx = dep_id as usize;
+                    if idx < dep_seen.len() && !dep_seen[idx] {
+                        dep_seen[idx] = true;
+                        wanted_db_paths.push(dep_id);
+                    }
+                }
+            }
+        }
+    }
+
+    (wanted_nodes, wanted_db_paths)
+}
+
 /// Resolve requested targets (or defaults/roots), detect cycles, and compute dirty edges.
 pub fn compute_plan(
     graph: &Graph,
@@ -49,9 +99,18 @@ pub fn compute_plan(
     requested_targets: &[String],
     collect_explanations: bool,
 ) -> Result<BuildPlan, PlanError> {
-    let target_nodes = resolve_targets(graph, requested_targets)?;
-    let topo_edges = collect_wanted_edges(graph, &target_nodes)?;
+    let topo_edges = collect_wanted_subgraph(graph, requested_targets)?;
+    compute_plan_for_edges(graph, fs, db, topo_edges, collect_explanations)
+}
 
+/// Compute dirty edges for an already collected topological edge subgraph.
+pub fn compute_plan_for_edges(
+    graph: &Graph,
+    fs: &HashFs,
+    db: &BuildDb,
+    topo_edges: Vec<EdgeId>,
+    collect_explanations: bool,
+) -> Result<BuildPlan, PlanError> {
     let mut is_dirty = vec![false; graph.edge_count()];
     let mut dirty_edges = Vec::new();
     let mut explanations = Vec::new();
@@ -293,6 +352,7 @@ fn edge_dirty_reason(
 
     let is_restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
     let is_generator = graph.edge_flags[ei] & edge_flags::GENERATOR != 0;
+    let mut effective_output_mtime = min_output_mtime;
     let requires_deps = graph.edge_flags[ei] & edge_flags::HAS_DEPS != 0;
     if let Some(rec) = db.get_record(primary_out) {
         if rec.hash != BuildHash(0) {
@@ -308,8 +368,12 @@ fn edge_dirty_reason(
                         let st = fs.node_state(n).unwrap_or_default();
                         (graph.node_path(n), to_cached(st))
                     }),
-                db.record_deps(rec).map(|dep| {
-                    let st: FileState = fs.path_state(graph, dep).unwrap_or_default();
+                db.record_dep_ids(rec).iter().map(|&dep_id| {
+                    let dep = db.path_str(dep_id);
+                    let st: FileState = fs
+                        .db_path_state(dep_id)
+                        .or_else(|| fs.path_state(graph, dep))
+                        .unwrap_or_default();
                     (dep, to_cached(st))
                 }),
             );
@@ -342,6 +406,10 @@ fn edge_dirty_reason(
             }
         }
 
+        if is_restat && rec.output_mtime_nanos > 0 {
+            effective_output_mtime = rec.output_mtime_nanos;
+        }
+
         if requires_deps && rec.discovered_deps.is_empty() && rec.output_mtime_nanos == 0 {
             return Ok(Some(if explain {
                 format!("deps for {primary_out} are missing")
@@ -350,9 +418,13 @@ fn edge_dirty_reason(
             }));
         }
 
-        for dep in db.record_deps(rec) {
-            let st = fs.path_state(graph, dep).unwrap_or_default();
+        for &dep_id in db.record_dep_ids(rec) {
+            let st = fs.db_path_state(dep_id).unwrap_or_else(|| {
+                let dep = db.path_str(dep_id);
+                fs.path_state(graph, dep).unwrap_or_default()
+            });
             if !st.exists {
+                let dep = db.path_str(dep_id);
                 return Ok(Some(if explain {
                     format!("output {primary_out}: discovered dep {dep} is missing")
                 } else {
@@ -377,7 +449,7 @@ fn edge_dirty_reason(
         }));
     }
 
-    if max_input_mtime > min_output_mtime {
+    if max_input_mtime > effective_output_mtime {
         return Ok(Some(if explain {
             format!("output {primary_out}: input is newer than output")
         } else {
@@ -767,6 +839,64 @@ mod tests {
         let err = compute_plan(&cyclic, &hfs3, &db, &[String::from("a")], false)
             .expect_err("cycle error");
         assert_eq!(err.to_string(), "dependency cycle: a -> b -> a");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_respects_migrated_restat_mtime() {
+        use jonin_state::{unix_nanos_to_ninja_mtime, NinjaLog, NinjaLogEntry};
+
+        let dir = std::env::temp_dir().join(format!("jonin-plan-restat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("out.h"), b"header").expect("write out.h");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("in.h"), b"newer input").expect("write in.h");
+
+        let manifest =
+            "rule inst\n  command = cp $in $out\n  restat = 1\nbuild out.h: inst in.h\ndefault out.h\n";
+        let graph = parse_str(manifest).expect("parse");
+
+        let mut hfs = HashFs::new(dir.clone(), graph.node_count(), false);
+        let empty_db = BuildDb::new();
+        hfs.sync(&graph, &empty_db, WatchmanMode::Off)
+            .expect("sync");
+        let in_mtime = hfs
+            .node_state(graph.find_node("in.h").expect("in.h"))
+            .expect("in state")
+            .mtime_nanos;
+
+        // Migrated .ninja_log records restat mtime >= newest input -> clean even though
+        // on disk out.h is older than in.h.
+        let mut log = NinjaLog::new();
+        log.record(NinjaLogEntry {
+            start_ms: 0,
+            end_ms: 10,
+            mtime: unix_nanos_to_ninja_mtime(in_mtime + 1_000_000_000),
+            output: String::from("out.h"),
+            command_hash: ninja_command_hash("cp in.h out.h"),
+        });
+        let mut db = BuildDb::new();
+        db.import_ninja_logs(&log, None);
+
+        let clean = compute_plan(&graph, &hfs, &db, &[], true).expect("plan restat clean");
+        assert_eq!(clean.dirty_edges, Vec::<EdgeId>::new());
+
+        // If migrated restat mtime is older than input, edge must still be dirty.
+        let mut stale_log = NinjaLog::new();
+        stale_log.record(NinjaLogEntry {
+            start_ms: 0,
+            end_ms: 10,
+            mtime: unix_nanos_to_ninja_mtime(in_mtime - 1_000_000_000),
+            output: String::from("out.h"),
+            command_hash: ninja_command_hash("cp in.h out.h"),
+        });
+        let mut stale_db = BuildDb::new();
+        stale_db.import_ninja_logs(&stale_log, None);
+
+        let dirty = compute_plan(&graph, &hfs, &stale_db, &[], true).expect("plan restat dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
 
         let _ = fs::remove_dir_all(&dir);
     }

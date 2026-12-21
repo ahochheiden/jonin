@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use hashbrown::HashMap;
 use jonin_graph::{canonicalize_path, Graph, NodeId, PathStyle};
-use jonin_state::{BuildDb, CachedFileState};
+use jonin_state::{BuildDb, CachedFileState, DbPathId};
+use rayon::prelude::*;
 
 use crate::stat::{digest_path, stat_batch, stat_path};
 use crate::watchman::{
@@ -20,12 +21,21 @@ pub struct SyncReport {
     pub watchman_clocks: Vec<(String, String)>,
     pub stat_count: usize,
     pub watchman_changed_count: usize,
+    pub state_changed_count: usize,
+    pub invalidated_db_paths: Vec<DbPathId>,
 }
 
-/// Flat `NodeId` indexed HashFS backed by optional Watchman deltas and rayon parallel `stat`.
+/// Restricts `HashFs::sync_scoped` to the nodes and discovered deps needed for a target subgraph.
+pub struct SyncScope<'a> {
+    pub wanted_nodes: &'a [NodeId],
+    pub wanted_db_paths: &'a [DbPathId],
+}
+
+/// Flat `NodeId` and `DbPathId` indexed HashFS backed by optional Watchman deltas and parallel `stat`.
 pub struct HashFs {
     base_dir: PathBuf,
     node_states: Vec<Option<FileState>>,
+    db_path_states: Vec<Option<FileState>>,
     extra_states: HashMap<String, FileState>,
     use_digests: bool,
 }
@@ -35,6 +45,7 @@ impl HashFs {
         Self {
             base_dir,
             node_states: vec![None; node_count],
+            db_path_states: Vec::new(),
             extra_states: HashMap::new(),
             use_digests,
         }
@@ -42,6 +53,10 @@ impl HashFs {
 
     pub fn node_state(&self, id: NodeId) -> Option<FileState> {
         self.node_states.get(id.0 as usize).copied().flatten()
+    }
+
+    pub fn db_path_state(&self, id: DbPathId) -> Option<FileState> {
+        self.db_path_states.get(id as usize).copied().flatten()
     }
 
     pub fn update_node_state(&mut self, id: NodeId, path: &str, mut st: FileState) -> FileState {
@@ -75,12 +90,24 @@ impl HashFs {
     }
 
     /// Synchronize node states against disk using Watchman deltas across the build dir and
-    /// discovered source roots when valid, falling back to rayon parallel `stat`.
+    /// discovered source roots when valid, falling back to parallel `stat`.
     pub fn sync(
         &mut self,
         graph: &Graph,
         db: &BuildDb,
         mode: WatchmanMode,
+    ) -> Result<SyncReport, watchman_rs_client::Error> {
+        self.sync_scoped(graph, db, mode, None)
+    }
+
+    /// Synchronize only the requested target subgraph when `scope` is `Some`, or the full graph
+    /// when `scope` is `None`.
+    pub fn sync_scoped(
+        &mut self,
+        graph: &Graph,
+        db: &BuildDb,
+        mode: WatchmanMode,
+        scope: Option<&SyncScope<'_>>,
     ) -> Result<SyncReport, watchman_rs_client::Error> {
         let extra_dirs = discover_source_roots(&self.base_dir, graph);
         let saved_clocks = db.all_watchman_clocks();
@@ -91,7 +118,7 @@ impl HashFs {
             graph.path_style,
             mode,
         )?;
-        Ok(self.apply_sync_roots(graph, db, &deltas))
+        Ok(self.apply_sync_roots_scoped(graph, db, &deltas, scope))
     }
 
     /// Apply a single pre fetched Watchman delta (directly unit testable without a daemon).
@@ -102,8 +129,8 @@ impl HashFs {
         delta: Option<&WatchmanDelta>,
     ) -> SyncReport {
         match delta {
-            Some(d) => self.apply_sync_roots(graph, db, std::slice::from_ref(d)),
-            None => self.apply_sync_roots(graph, db, &[]),
+            Some(d) => self.apply_sync_roots_scoped(graph, db, std::slice::from_ref(d), None),
+            None => self.apply_sync_roots_scoped(graph, db, &[], None),
         }
     }
 
@@ -114,7 +141,19 @@ impl HashFs {
         db: &BuildDb,
         deltas: &[WatchmanDelta],
     ) -> SyncReport {
+        self.apply_sync_roots_scoped(graph, db, deltas, None)
+    }
+
+    /// Apply one or more Watchman root deltas, optionally restricted to `scope`.
+    pub fn apply_sync_roots_scoped(
+        &mut self,
+        graph: &Graph,
+        db: &BuildDb,
+        deltas: &[WatchmanDelta],
+        scope: Option<&SyncScope<'_>>,
+    ) -> SyncReport {
         self.node_states.resize(graph.node_count(), None);
+        self.db_path_states.resize(db.path_count(), None);
         let style = graph.path_style;
 
         let watchman_clocks: Vec<(String, String)> = deltas
@@ -129,14 +168,12 @@ impl HashFs {
         };
 
         let valid_roots: Vec<&WatchmanDelta> = if db.has_file_states() {
+            let saved = db.all_watchman_clocks();
             deltas
                 .iter()
                 .filter(|d| {
                     !d.is_fresh_instance
-                        && db
-                            .all_watchman_clocks()
-                            .iter()
-                            .any(|(r, _)| paths_equal(r, &d.root, style))
+                        && saved.iter().any(|(r, _)| paths_equal(r, &d.root, style))
                 })
                 .collect()
         } else {
@@ -153,134 +190,253 @@ impl HashFs {
                 .any(|d| is_under_root(&base_prefix, &d.root, style));
 
             let mut to_stat_nodes: Vec<(NodeId, &str)> = Vec::new();
-            let mut matched_in_graph = 0usize;
+            let mut to_stat_db_paths: Vec<(DbPathId, &str)> = Vec::new();
+            let mut dep_to_node: Vec<(DbPathId, NodeId)> = Vec::new();
             let mut has_parent_rel_nodes = false;
+            let mut has_parent_rel_db = false;
 
-            for (n, slot) in self
-                .node_states
-                .iter_mut()
-                .enumerate()
-                .take(graph.node_count())
-            {
-                let nid = NodeId(n as u32);
-                let path = graph.node_path(nid);
-                let covered = if is_external_path(path) {
-                    if path.starts_with("../") || path == ".." {
-                        has_parent_rel_nodes = true;
-                    }
-                    let abs = resolve_canonical_abs(&base_prefix, path, style);
-                    valid_roots
-                        .iter()
-                        .any(|d| is_under_root(&abs, &d.root, style))
-                } else {
-                    base_covered
-                };
+            if let Some(sc) = scope {
+                let mut wanted_node_mask =
+                    if !sc.wanted_db_paths.is_empty() || report.watchman_changed_count > 0 {
+                        let mut mask = vec![false; graph.node_count()];
+                        for &nid in sc.wanted_nodes {
+                            mask[nid.0 as usize] = true;
+                        }
+                        mask
+                    } else {
+                        Vec::new()
+                    };
 
-                if covered {
-                    if let Some(cached) = db.get_file_state(path) {
-                        *slot = Some(from_cached(cached));
-                        matched_in_graph += 1;
+                for &nid in sc.wanted_nodes {
+                    let path = graph.node_path(nid);
+                    let covered = is_path_covered(
+                        path,
+                        &base_prefix,
+                        base_covered,
+                        &valid_roots,
+                        style,
+                        &mut has_parent_rel_nodes,
+                    );
+                    if covered {
+                        if let Some(cached) = db.get_file_state(path) {
+                            self.node_states[nid.0 as usize] = Some(from_cached(cached));
+                        } else {
+                            to_stat_nodes.push((nid, path));
+                        }
                     } else {
                         to_stat_nodes.push((nid, path));
                     }
-                } else {
-                    to_stat_nodes.push((nid, path));
                 }
-            }
 
-            let mut to_stat_extra: Vec<String> = Vec::new();
-            let mut has_parent_rel_extra = false;
-            if matched_in_graph < db.file_state_count() {
-                for (path, cached) in db.iter_file_states() {
-                    if graph.find_node(path).is_some() {
-                        continue;
-                    }
-                    let covered = if is_external_path(path) {
-                        if path.starts_with("../") || path == ".." {
-                            has_parent_rel_extra = true;
+                for &dep_id in sc.wanted_db_paths {
+                    let path = db.path_str(dep_id);
+                    if let Some(nid) = graph.find_node(path) {
+                        if wanted_node_mask[nid.0 as usize] {
+                            dep_to_node.push((dep_id, nid));
+                            continue;
                         }
-                        let abs = resolve_canonical_abs(&base_prefix, path, style);
-                        valid_roots
-                            .iter()
-                            .any(|d| is_under_root(&abs, &d.root, style))
-                    } else {
-                        base_covered
-                    };
+                    }
+                    let covered = is_path_covered(
+                        path,
+                        &base_prefix,
+                        base_covered,
+                        &valid_roots,
+                        style,
+                        &mut has_parent_rel_db,
+                    );
                     if covered {
-                        self.extra_states
-                            .insert(path.to_owned(), from_cached(cached));
+                        if let Some(cached) = db.get_file_state_by_id(dep_id) {
+                            self.db_path_states[dep_id as usize] = Some(from_cached(cached));
+                        } else {
+                            to_stat_db_paths.push((dep_id, path));
+                        }
                     } else {
-                        to_stat_extra.push(path.to_owned());
+                        to_stat_db_paths.push((dep_id, path));
                     }
                 }
-            }
 
-            if report.watchman_changed_count > 0 {
-                let parent_node_index: HashMap<String, NodeId> = if has_parent_rel_nodes {
-                    let mut map = HashMap::new();
-                    for n in 0..graph.node_count() {
-                        let nid = NodeId(n as u32);
-                        let p = graph.node_path(nid);
-                        if p.starts_with("../") || p == ".." {
-                            let abs = resolve_canonical_abs(&base_prefix, p, style);
-                            map.insert(lookup_key(&abs, style), nid);
+                if report.watchman_changed_count > 0 {
+                    if wanted_node_mask.is_empty() {
+                        wanted_node_mask = vec![false; graph.node_count()];
+                        for &nid in sc.wanted_nodes {
+                            wanted_node_mask[nid.0 as usize] = true;
                         }
                     }
-                    map
-                } else {
-                    HashMap::new()
-                };
+                    let mut wanted_db_mask = vec![false; db.path_count()];
+                    for &dep_id in sc.wanted_db_paths {
+                        wanted_db_mask[dep_id as usize] = true;
+                    }
+                    let parent_node_index = if has_parent_rel_nodes {
+                        build_parent_node_index_subset(graph, sc.wanted_nodes, &base_prefix, style)
+                    } else {
+                        HashMap::new()
+                    };
+                    let parent_db_index = if has_parent_rel_db {
+                        build_parent_db_index_subset(db, sc.wanted_db_paths, &base_prefix, style)
+                    } else {
+                        HashMap::new()
+                    };
 
-                let parent_extra_index: HashMap<String, String> = if has_parent_rel_extra {
-                    let mut map = HashMap::new();
-                    for p in self.extra_states.keys() {
-                        if p.starts_with("../") || p == ".." {
-                            let abs = resolve_canonical_abs(&base_prefix, p, style);
-                            map.insert(lookup_key(&abs, style), p.clone());
+                    for delta in &valid_roots {
+                        for changed in &delta.changed_paths {
+                            let changed_abs = if is_absolute_canonical(changed, style) {
+                                normalize_abs_str(changed, style)
+                            } else {
+                                normalize_abs_str(&join_root_rel(&delta.root, changed), style)
+                            };
+                            let rel = strip_root_prefix(&changed_abs, &base_prefix, style);
+
+                            let mut matched_node = None;
+                            if let Some(r) = rel {
+                                matched_node = graph.find_node(r);
+                            }
+                            if matched_node.is_none() {
+                                matched_node = graph.find_node(&changed_abs);
+                            }
+                            if matched_node.is_none() && !parent_node_index.is_empty() {
+                                let key = lookup_key(&changed_abs, style);
+                                matched_node = parent_node_index.get(&key).copied();
+                            }
+                            if let Some(nid) = matched_node {
+                                let np = graph.node_path(nid);
+                                if wanted_node_mask[nid.0 as usize] {
+                                    to_stat_nodes.push((nid, np));
+                                } else if let Some(db_id) = db.find_path(np) {
+                                    if db.get_file_state_by_id(db_id).is_some() {
+                                        report.invalidated_db_paths.push(db_id);
+                                    }
+                                }
+                            }
+
+                            let mut matched_db = rel.and_then(|r| db.find_path(r));
+                            if matched_db.is_none() {
+                                matched_db = db.find_path(&changed_abs);
+                            }
+                            if matched_db.is_none() && !parent_db_index.is_empty() {
+                                let key = lookup_key(&changed_abs, style);
+                                matched_db = parent_db_index.get(&key).copied();
+                            }
+                            if let Some(db_id) = matched_db {
+                                if wanted_db_mask[db_id as usize] {
+                                    to_stat_db_paths.push((db_id, db.path_str(db_id)));
+                                } else if db.get_file_state_by_id(db_id).is_some() {
+                                    report.invalidated_db_paths.push(db_id);
+                                }
+                            }
                         }
                     }
-                    map
-                } else {
-                    HashMap::new()
-                };
-
-                for delta in &valid_roots {
-                    for changed in &delta.changed_paths {
-                        let changed_abs = if is_absolute_canonical(changed, style) {
-                            normalize_abs_str(changed, style)
+                    report.invalidated_db_paths.sort_unstable();
+                    report.invalidated_db_paths.dedup();
+                }
+            } else {
+                let mut matched_in_graph = 0usize;
+                for (n, slot) in self
+                    .node_states
+                    .iter_mut()
+                    .enumerate()
+                    .take(graph.node_count())
+                {
+                    let nid = NodeId(n as u32);
+                    let path = graph.node_path(nid);
+                    let covered = is_path_covered(
+                        path,
+                        &base_prefix,
+                        base_covered,
+                        &valid_roots,
+                        style,
+                        &mut has_parent_rel_nodes,
+                    );
+                    if covered {
+                        if let Some(cached) = db.get_file_state(path) {
+                            *slot = Some(from_cached(cached));
+                            matched_in_graph += 1;
                         } else {
-                            normalize_abs_str(&join_root_rel(&delta.root, changed), style)
-                        };
+                            to_stat_nodes.push((nid, path));
+                        }
+                    } else {
+                        to_stat_nodes.push((nid, path));
+                    }
+                }
 
-                        let mut matched_node = None;
-                        if let Some(rel) = strip_root_prefix(&changed_abs, &base_prefix, style) {
-                            if let Some(nid) = graph.find_node(rel) {
-                                matched_node = Some(nid);
-                            } else if self.extra_states.contains_key(rel) {
-                                to_stat_extra.push(rel.to_owned());
-                            }
+                if matched_in_graph < db.file_state_count() {
+                    for (db_id, path, cached) in db.iter_file_states_with_ids() {
+                        if let Some(nid) = graph.find_node(path) {
+                            dep_to_node.push((db_id, nid));
+                            continue;
                         }
-                        if matched_node.is_none() {
-                            if let Some(nid) = graph.find_node(&changed_abs) {
-                                matched_node = Some(nid);
-                            } else if self.extra_states.contains_key(&changed_abs) {
-                                to_stat_extra.push(changed_abs.clone());
-                            }
+                        let covered = is_path_covered(
+                            path,
+                            &base_prefix,
+                            base_covered,
+                            &valid_roots,
+                            style,
+                            &mut has_parent_rel_db,
+                        );
+                        if covered {
+                            self.db_path_states[db_id as usize] = Some(from_cached(cached));
+                        } else {
+                            to_stat_db_paths.push((db_id, path));
                         }
-                        if matched_node.is_none() && !parent_node_index.is_empty() {
-                            let key = lookup_key(&changed_abs, style);
-                            if let Some(&nid) = parent_node_index.get(&key) {
-                                matched_node = Some(nid);
+                    }
+                }
+
+                if report.watchman_changed_count > 0 {
+                    let parent_node_index = if has_parent_rel_nodes {
+                        let all: Vec<NodeId> =
+                            (0..graph.node_count()).map(|i| NodeId(i as u32)).collect();
+                        build_parent_node_index_subset(graph, &all, &base_prefix, style)
+                    } else {
+                        HashMap::new()
+                    };
+                    let parent_db_index = if has_parent_rel_db {
+                        let all_ids: Vec<DbPathId> = self
+                            .db_path_states
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, st)| st.map(|_| i as DbPathId))
+                            .collect();
+                        build_parent_db_index_subset(db, &all_ids, &base_prefix, style)
+                    } else {
+                        HashMap::new()
+                    };
+
+                    for delta in &valid_roots {
+                        for changed in &delta.changed_paths {
+                            let changed_abs = if is_absolute_canonical(changed, style) {
+                                normalize_abs_str(changed, style)
+                            } else {
+                                normalize_abs_str(&join_root_rel(&delta.root, changed), style)
+                            };
+                            let rel = strip_root_prefix(&changed_abs, &base_prefix, style);
+
+                            let mut matched_node = None;
+                            if let Some(r) = rel {
+                                matched_node = graph.find_node(r);
                             }
-                        }
-                        if !parent_extra_index.is_empty() {
-                            let key = lookup_key(&changed_abs, style);
-                            if let Some(orig_key) = parent_extra_index.get(&key) {
-                                to_stat_extra.push(orig_key.clone());
+                            if matched_node.is_none() {
+                                matched_node = graph.find_node(&changed_abs);
                             }
-                        }
-                        if let Some(nid) = matched_node {
-                            to_stat_nodes.push((nid, graph.node_path(nid)));
+                            if matched_node.is_none() && !parent_node_index.is_empty() {
+                                let key = lookup_key(&changed_abs, style);
+                                matched_node = parent_node_index.get(&key).copied();
+                            }
+                            if let Some(nid) = matched_node {
+                                to_stat_nodes.push((nid, graph.node_path(nid)));
+                            } else {
+                                let mut matched_db = rel.and_then(|r| db.find_path(r));
+                                if matched_db.is_none() {
+                                    matched_db = db.find_path(&changed_abs);
+                                }
+                                if matched_db.is_none() && !parent_db_index.is_empty() {
+                                    let key = lookup_key(&changed_abs, style);
+                                    matched_db = parent_db_index.get(&key).copied();
+                                }
+                                if let Some(db_id) = matched_db {
+                                    if self.db_path_states[db_id as usize].is_some() {
+                                        to_stat_db_paths.push((db_id, db.path_str(db_id)));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -292,29 +448,78 @@ impl HashFs {
                 let paths: Vec<&str> = to_stat_nodes.iter().map(|&(_, p)| p).collect();
                 let stats = stat_batch(&self.base_dir, &paths);
                 report.stat_count += stats.len();
-                for ((nid, path), mut st) in to_stat_nodes.into_iter().zip(stats) {
-                    self.preserve_or_compute_digest(
-                        path,
-                        self.node_states[nid.0 as usize],
-                        &mut st,
-                    );
+                let entries = to_stat_nodes
+                    .into_iter()
+                    .map(|(nid, path)| (nid, path, db.get_file_state(path)));
+                for (nid, st) in self.settle_states(entries, stats, &mut report) {
                     self.node_states[nid.0 as usize] = Some(st);
                 }
             }
 
-            if !to_stat_extra.is_empty() {
-                to_stat_extra.sort_unstable();
-                to_stat_extra.dedup();
-                let refs: Vec<&str> = to_stat_extra.iter().map(String::as_str).collect();
+            if !to_stat_db_paths.is_empty() {
+                to_stat_db_paths.sort_unstable_by_key(|&(id, _)| id);
+                to_stat_db_paths.dedup_by_key(|(id, _)| *id);
+                let refs: Vec<&str> = to_stat_db_paths.iter().map(|&(_, p)| p).collect();
                 let stats = stat_batch(&self.base_dir, &refs);
                 report.stat_count += stats.len();
-                for (path, mut st) in to_stat_extra.into_iter().zip(stats) {
-                    let prev = self.extra_states.get(&path).copied();
-                    self.preserve_or_compute_digest(&path, prev, &mut st);
-                    self.extra_states.insert(path, st);
+                let entries = to_stat_db_paths
+                    .into_iter()
+                    .map(|(db_id, path)| (db_id, path, db.get_file_state_by_id(db_id)));
+                for (db_id, st) in self.settle_states(entries, stats, &mut report) {
+                    self.db_path_states[db_id as usize] = Some(st);
                 }
             }
 
+            for (dep_id, nid) in dep_to_node {
+                self.db_path_states[dep_id as usize] = self.node_states[nid.0 as usize];
+            }
+
+            return report;
+        }
+
+        if let Some(sc) = scope {
+            if !sc.wanted_nodes.is_empty() {
+                let node_paths: Vec<&str> = sc
+                    .wanted_nodes
+                    .iter()
+                    .map(|&nid| graph.node_path(nid))
+                    .collect();
+                let node_stats = stat_batch(&self.base_dir, &node_paths);
+                report.stat_count += node_stats.len();
+                let entries = sc
+                    .wanted_nodes
+                    .iter()
+                    .zip(node_paths.iter())
+                    .map(|(&nid, &path)| (nid, path, db.get_file_state(path)));
+                for (nid, st) in self.settle_states(entries, node_stats, &mut report) {
+                    self.node_states[nid.0 as usize] = Some(st);
+                }
+            }
+
+            if !sc.wanted_db_paths.is_empty() {
+                let mut extra_db: Vec<(DbPathId, &str)> = Vec::new();
+                for &dep_id in sc.wanted_db_paths {
+                    let path = db.path_str(dep_id);
+                    if let Some(nid) = graph.find_node(path) {
+                        if let Some(st) = self.node_states[nid.0 as usize] {
+                            self.db_path_states[dep_id as usize] = Some(st);
+                            continue;
+                        }
+                    }
+                    extra_db.push((dep_id, path));
+                }
+                if !extra_db.is_empty() {
+                    let refs: Vec<&str> = extra_db.iter().map(|&(_, p)| p).collect();
+                    let extra_stats = stat_batch(&self.base_dir, &refs);
+                    report.stat_count += extra_stats.len();
+                    let entries = extra_db
+                        .into_iter()
+                        .map(|(dep_id, path)| (dep_id, path, db.get_file_state_by_id(dep_id)));
+                    for (dep_id, st) in self.settle_states(entries, extra_stats, &mut report) {
+                        self.db_path_states[dep_id as usize] = Some(st);
+                    }
+                }
+            }
             return report;
         }
 
@@ -323,28 +528,35 @@ impl HashFs {
             .collect();
         let node_stats = stat_batch(&self.base_dir, &node_paths);
         report.stat_count += node_stats.len();
-        for (i, mut st) in node_stats.into_iter().enumerate() {
-            let path = node_paths[i];
-            let prev = db.get_file_state(path).map(from_cached);
-            self.preserve_or_compute_digest(path, prev, &mut st);
+        let entries = node_paths
+            .iter()
+            .enumerate()
+            .map(|(i, &path)| (i, path, db.get_file_state(path)));
+        for (i, st) in self.settle_states(entries, node_stats, &mut report) {
             self.node_states[i] = Some(st);
         }
 
-        let mut extra_paths: Vec<&str> = Vec::new();
-        for dep in db.iter_all_discovered_deps() {
-            if graph.find_node(dep).is_none() && !self.extra_states.contains_key(dep) {
-                extra_paths.push(dep);
+        let mut extra_db_ids: Vec<DbPathId> = Vec::new();
+        for dep_id in db.iter_all_discovered_dep_ids() {
+            let path = db.path_str(dep_id);
+            if let Some(nid) = graph.find_node(path) {
+                self.db_path_states[dep_id as usize] = self.node_states[nid.0 as usize];
+            } else {
+                extra_db_ids.push(dep_id);
             }
         }
-        extra_paths.sort_unstable();
-        extra_paths.dedup();
-        if !extra_paths.is_empty() {
+        extra_db_ids.sort_unstable();
+        extra_db_ids.dedup();
+        if !extra_db_ids.is_empty() {
+            let extra_paths: Vec<&str> = extra_db_ids.iter().map(|&id| db.path_str(id)).collect();
             let extra_stats = stat_batch(&self.base_dir, &extra_paths);
             report.stat_count += extra_stats.len();
-            for (path, mut st) in extra_paths.into_iter().zip(extra_stats) {
-                let prev = db.get_file_state(path).map(from_cached);
-                self.preserve_or_compute_digest(path, prev, &mut st);
-                self.extra_states.insert(path.to_owned(), st);
+            let entries = extra_db_ids
+                .into_iter()
+                .zip(extra_paths)
+                .map(|(dep_id, path)| (dep_id, path, db.get_file_state_by_id(dep_id)));
+            for (dep_id, st) in self.settle_states(entries, extra_stats, &mut report) {
+                self.db_path_states[dep_id as usize] = Some(st);
             }
         }
 
@@ -362,15 +574,52 @@ impl HashFs {
         } else {
             db.set_watchman_clocks(&report.watchman_clocks);
         }
+        for &id in &report.invalidated_db_paths {
+            db.remove_file_state_by_id(id);
+        }
         for (i, state) in self.node_states.iter().enumerate() {
             if let Some(st) = *state {
                 let path = graph.node_path(NodeId(i as u32));
                 db.set_file_state(path, to_cached(st));
             }
         }
+        for (i, state) in self.db_path_states.iter().enumerate() {
+            if let Some(st) = *state {
+                db.set_file_state_by_id(i as DbPathId, to_cached(st));
+            }
+        }
         for (path, &st) in &self.extra_states {
             db.set_file_state(path, to_cached(st));
         }
+    }
+
+    fn settle_states<'a, K: Send>(
+        &self,
+        entries: impl Iterator<Item = (K, &'a str, Option<CachedFileState>)>,
+        stats: Vec<FileState>,
+        report: &mut SyncReport,
+    ) -> Vec<(K, FileState)> {
+        let mut items: Vec<(K, &str, Option<CachedFileState>, FileState)> = entries
+            .zip(stats)
+            .map(|((key, path, prev), st)| (key, path, prev, st))
+            .collect();
+        let fill = |(_, path, prev, st): &mut (K, &str, Option<CachedFileState>, FileState)| {
+            self.preserve_or_compute_digest(path, prev.map(from_cached), st);
+        };
+        if self.use_digests {
+            items.par_iter_mut().for_each(fill);
+        } else {
+            items.iter_mut().for_each(fill);
+        }
+        items
+            .into_iter()
+            .map(|(key, _, prev, st)| {
+                if prev != Some(to_cached(st)) {
+                    report.state_changed_count += 1;
+                }
+                (key, st)
+            })
+            .collect()
     }
 
     fn preserve_or_compute_digest(&self, path: &str, prev: Option<FileState>, st: &mut FileState) {
@@ -463,6 +712,69 @@ fn discover_source_roots(base_dir: &Path, graph: &Graph) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+fn is_path_covered(
+    path: &str,
+    base_prefix: &str,
+    base_covered: bool,
+    valid_roots: &[&WatchmanDelta],
+    style: PathStyle,
+    has_parent_rel: &mut bool,
+) -> bool {
+    if !is_external_path(path) {
+        return base_covered;
+    }
+    if is_absolute_canonical(path, style)
+        && !path.contains('\\')
+        && !path.contains("/./")
+        && !path.contains("/../")
+    {
+        return valid_roots
+            .iter()
+            .any(|d| is_under_root(path, &d.root, style));
+    }
+    if path.starts_with("../") || path == ".." {
+        *has_parent_rel = true;
+    }
+    let abs = resolve_canonical_abs(base_prefix, path, style);
+    valid_roots
+        .iter()
+        .any(|d| is_under_root(&abs, &d.root, style))
+}
+
+fn build_parent_node_index_subset(
+    graph: &Graph,
+    nodes: &[NodeId],
+    base_prefix: &str,
+    style: PathStyle,
+) -> HashMap<String, NodeId> {
+    let mut map = HashMap::new();
+    for &nid in nodes {
+        let p = graph.node_path(nid);
+        if p.starts_with("../") || p == ".." {
+            let abs = resolve_canonical_abs(base_prefix, p, style);
+            map.insert(lookup_key(&abs, style), nid);
+        }
+    }
+    map
+}
+
+fn build_parent_db_index_subset(
+    db: &BuildDb,
+    ids: &[DbPathId],
+    base_prefix: &str,
+    style: PathStyle,
+) -> HashMap<String, DbPathId> {
+    let mut map = HashMap::new();
+    for &id in ids {
+        let p = db.path_str(id);
+        if p.starts_with("../") || p == ".." {
+            let abs = resolve_canonical_abs(base_prefix, p, style);
+            map.insert(lookup_key(&abs, style), id);
+        }
+    }
+    map
 }
 
 fn is_external_path(path: &str) -> bool {
@@ -562,6 +874,33 @@ mod tests {
     use jonin_graph::{BindingRange, EdgeSpec, GraphBuilder, PathStyle, PoolId, RuleId, ScopeId};
 
     use super::*;
+
+    #[test]
+    fn hashfs_sync_digests_every_existing_node() {
+        let dir = std::env::temp_dir().join(format!("jonin-hashfs-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut b = GraphBuilder::new(PathStyle::NATIVE);
+        let mut nodes = Vec::new();
+        for i in 0..64 {
+            let name = format!("f{i}.c");
+            fs::write(dir.join(&name), format!("content {i}")).expect("write");
+            nodes.push((b.intern_node(&name), Some(format!("content {i}"))));
+        }
+        nodes.push((b.intern_node("missing.c"), None));
+        let graph = b.finish();
+
+        let mut hfs = HashFs::new(dir.clone(), graph.node_count(), true);
+        let report = hfs.apply_sync_roots_scoped(&graph, &BuildDb::new(), &[], None);
+        assert_eq!(report.state_changed_count, nodes.len());
+        for (nid, content) in nodes {
+            let expected = content.map(|c| Digest(*blake3::hash(c.as_bytes()).as_bytes()));
+            assert_eq!(hfs.node_state(nid).expect("state").digest, expected);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn hashfs_watchman_delta_only_stats_changed_nodes() {
@@ -703,5 +1042,100 @@ mod tests {
         assert_eq!(fs2.node_state(out_node).expect("out").size, 3);
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn hashfs_scoped_sync_limits_stats_and_invalidates_out_of_scope_changes() {
+        let dir = std::env::temp_dir().join(format!("jonin-hashfs-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.c"), b"v1").expect("write a.c");
+        fs::write(dir.join("b.c"), b"v1").expect("write b.c");
+
+        let mut b = GraphBuilder::new(PathStyle::NATIVE);
+        let a = b.intern_node("a.c");
+        let c = b.intern_node("b.c");
+        let out_a = b.intern_node("a.o");
+        let out_b = b.intern_node("b.o");
+        b.add_edge(EdgeSpec {
+            rule: RuleId::PHONY,
+            scope: ScopeId::ROOT,
+            pool: PoolId::DEFAULT,
+            flags: 0,
+            bindings: BindingRange::EMPTY,
+            explicit_inputs: &[a],
+            implicit_inputs: &[],
+            order_only_inputs: &[],
+            explicit_outputs: &[out_a],
+            implicit_outputs: &[],
+            validations: &[],
+        })
+        .expect("edge a");
+        b.add_edge(EdgeSpec {
+            rule: RuleId::PHONY,
+            scope: ScopeId::ROOT,
+            pool: PoolId::DEFAULT,
+            flags: 0,
+            bindings: BindingRange::EMPTY,
+            explicit_inputs: &[c],
+            implicit_inputs: &[],
+            order_only_inputs: &[],
+            explicit_outputs: &[out_b],
+            implicit_outputs: &[],
+            validations: &[],
+        })
+        .expect("edge b");
+        let graph = b.finish();
+
+        // Scoped cold sync only stats the wanted nodes, not unrelated graph nodes.
+        let mut db = BuildDb::new();
+        let scope_a = SyncScope {
+            wanted_nodes: &[a, out_a],
+            wanted_db_paths: &[],
+        };
+        let mut fs_cold = HashFs::new(dir.clone(), graph.node_count(), false);
+        let r_cold = fs_cold.apply_sync_roots_scoped(&graph, &db, &[], Some(&scope_a));
+        assert_eq!(r_cold.stat_count, 2);
+        assert_eq!(r_cold.state_changed_count, 2);
+
+        // Full Watchman seed caches all 4 nodes.
+        let root_str = normalize_root_path(&dir, PathStyle::NATIVE);
+        let seed = WatchmanDelta {
+            root: root_str.clone(),
+            clock: String::from("c:1:1"),
+            is_fresh_instance: true,
+            changed_paths: Vec::new(),
+        };
+        let mut fs_seed = HashFs::new(dir.clone(), graph.node_count(), false);
+        let r_seed = fs_seed.apply_sync(&graph, &db, Some(&seed));
+        fs_seed.export_to_db(&graph, &mut db, &r_seed);
+
+        // Unchanged rerun produces state_changed_count == 0 even when re-statting.
+        let mut fs_unchanged = HashFs::new(dir.clone(), graph.node_count(), false);
+        let r_unchanged = fs_unchanged.apply_sync_roots_scoped(&graph, &db, &[], Some(&scope_a));
+        assert_eq!(r_unchanged.stat_count, 2);
+        assert_eq!(r_unchanged.state_changed_count, 0);
+
+        // Watchman change to out-of-scope b.c during scoped sync of a.o invalidates b.c in db.
+        let delta_b = WatchmanDelta {
+            root: root_str,
+            clock: String::from("c:1:2"),
+            is_fresh_instance: false,
+            changed_paths: vec![String::from("b.c")],
+        };
+        let mut fs_scoped = HashFs::new(dir.clone(), graph.node_count(), false);
+        let r_scoped = fs_scoped.apply_sync_roots_scoped(
+            &graph,
+            &db,
+            std::slice::from_ref(&delta_b),
+            Some(&scope_a),
+        );
+        assert_eq!(r_scoped.stat_count, 0);
+        assert_eq!(r_scoped.invalidated_db_paths.len(), 1);
+        fs_scoped.export_to_db(&graph, &mut db, &r_scoped);
+        assert!(db.get_file_state("b.c").is_none());
+        assert!(db.get_file_state("a.c").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

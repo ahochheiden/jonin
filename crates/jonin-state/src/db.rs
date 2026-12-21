@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use hashbrown::{HashMap, HashTable};
 
-use crate::ninja_deps::NinjaDepsLog;
+use crate::ninja_deps::{ninja_mtime_to_unix_nanos, NinjaDepsLog};
 use crate::ninja_log::NinjaLog;
 
 pub const DB_MAGIC: [u8; 8] = *b"JONINDB\0";
@@ -236,11 +236,33 @@ impl BuildDb {
         *slot = Some(state);
     }
 
-    pub fn remove_file_state(&mut self, path: &str) {
-        if let Some(id) = self.paths.get(path) {
-            if self.file_states[id as usize].take().is_some() {
+    pub fn path_count(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn get_file_state_by_id(&self, id: DbPathId) -> Option<CachedFileState> {
+        self.file_states.get(id as usize).copied().flatten()
+    }
+
+    pub fn set_file_state_by_id(&mut self, id: DbPathId, state: CachedFileState) {
+        let slot = &mut self.file_states[id as usize];
+        if slot.is_none() {
+            self.file_state_count += 1;
+        }
+        *slot = Some(state);
+    }
+
+    pub fn remove_file_state_by_id(&mut self, id: DbPathId) {
+        if let Some(slot) = self.file_states.get_mut(id as usize) {
+            if slot.take().is_some() {
                 self.file_state_count = self.file_state_count.saturating_sub(1);
             }
+        }
+    }
+
+    pub fn remove_file_state(&mut self, path: &str) {
+        if let Some(id) = self.paths.get(path) {
+            self.remove_file_state_by_id(id);
         }
     }
 
@@ -249,6 +271,15 @@ impl BuildDb {
             .iter()
             .enumerate()
             .filter_map(|(i, st)| st.map(|cached| (self.paths.path(i as DbPathId), cached)))
+    }
+
+    pub fn iter_file_states_with_ids(
+        &self,
+    ) -> impl Iterator<Item = (DbPathId, &str, CachedFileState)> {
+        self.file_states.iter().enumerate().filter_map(|(i, st)| {
+            let id = i as DbPathId;
+            st.map(|cached| (id, self.paths.path(id), cached))
+        })
     }
 
     pub fn record_count(&self) -> usize {
@@ -267,6 +298,10 @@ impl BuildDb {
 
     pub fn record_deps<'a>(&'a self, rec: &'a BuildRecord) -> impl Iterator<Item = &'a str> {
         rec.discovered_deps.iter().map(|&id| self.paths.path(id))
+    }
+
+    pub fn record_dep_ids<'a>(&self, rec: &'a BuildRecord) -> &'a [DbPathId] {
+        &rec.discovered_deps
     }
 
     pub fn insert_record(&mut self, output: &str, record: BuildRecord) {
@@ -299,6 +334,12 @@ impl BuildDb {
         self.records
             .values()
             .flat_map(|rec| rec.discovered_deps.iter().map(|&id| self.paths.path(id)))
+    }
+
+    pub fn iter_all_discovered_dep_ids(&self) -> impl Iterator<Item = DbPathId> + '_ {
+        self.records
+            .values()
+            .flat_map(|rec| rec.discovered_deps.iter().copied())
     }
 
     pub fn watchman_clock_for(&self, root: &str) -> Option<&str> {
@@ -350,7 +391,11 @@ impl BuildDb {
             let id = self.intern_path(output);
             let rec = self.records.entry(id).or_default();
             rec.command_hash = entry.command_hash;
-            rec.output_mtime_nanos = entry.mtime;
+            rec.output_mtime_nanos = if entry.mtime > 0 {
+                ninja_mtime_to_unix_nanos(entry.mtime)
+            } else {
+                0
+            };
             rec.duration_ms = entry.elapsed_ms();
         }
         if let Some(deps_log) = deps {
@@ -367,8 +412,8 @@ impl BuildDb {
                     .collect();
                 let rec = self.records.entry(db_out_id).or_default();
                 rec.discovered_deps = dep_ids;
-                if rec.output_mtime_nanos == 0 {
-                    rec.output_mtime_nanos = dep_rec.mtime;
+                if rec.output_mtime_nanos == 0 && dep_rec.mtime > 0 {
+                    rec.output_mtime_nanos = ninja_mtime_to_unix_nanos(dep_rec.mtime);
                 }
             }
         }

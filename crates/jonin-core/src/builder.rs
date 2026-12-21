@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
-use jonin_fs::{stat_path, to_cached, FsView, HashFs, SyncReport, WatchmanMode};
+use jonin_fs::{stat_path, to_cached, FsView, HashFs, SyncReport, SyncScope, WatchmanMode};
 use jonin_graph::{canonicalize_path, edge_flags, EdgeId, Graph, PoolId};
 use jonin_parse::parse_dyndep_file;
 use jonin_sched::{
@@ -20,8 +20,8 @@ use jonin_state::{
 
 use crate::interrupt::interrupted;
 use crate::plan::{
-    compute_plan, digested_outputs, expand_hash_command, is_edge_self_clean, phony_alias_inputs,
-    BuildPlan, PlanError,
+    collect_sync_scope, collect_wanted_subgraph, compute_plan_for_edges, digested_outputs,
+    expand_hash_command, is_edge_self_clean, phony_alias_inputs, BuildPlan, PlanError,
 };
 use crate::status::{ActiveTaskDisplay, ProgressSnapshot, StatusPrinter};
 
@@ -138,17 +138,26 @@ pub fn run_build_with_executor<E: Executor>(
         }
     }
 
+    let plan_start = Instant::now();
+    let wanted_edges = collect_wanted_subgraph(graph, &opts.targets).map_err(BuildError::Plan)?;
+    let (wanted_nodes, wanted_db_paths) = collect_sync_scope(graph, db, &wanted_edges);
+    let pre_plan_elapsed = plan_start.elapsed();
+
     let sync_start = Instant::now();
     let mut hfs = HashFs::new(opts.base_dir.clone(), graph.node_count(), opts.use_digests);
+    let scope = SyncScope {
+        wanted_nodes: &wanted_nodes,
+        wanted_db_paths: &wanted_db_paths,
+    };
     let sync_report = hfs
-        .sync(graph, db, opts.watchman)
+        .sync_scoped(graph, db, opts.watchman, Some(&scope))
         .map_err(|err| BuildError::Watchman(err.to_string()))?;
     let sync_elapsed = sync_start.elapsed();
 
-    let plan_start = Instant::now();
-    let plan =
-        compute_plan(graph, &hfs, db, &opts.targets, opts.explain).map_err(BuildError::Plan)?;
-    let plan_elapsed = plan_start.elapsed();
+    let dirty_start = Instant::now();
+    let plan = compute_plan_for_edges(graph, &hfs, db, wanted_edges, opts.explain)
+        .map_err(BuildError::Plan)?;
+    let plan_elapsed = pre_plan_elapsed + dirty_start.elapsed();
 
     if opts.explain {
         for item in &plan.explanations {
@@ -158,9 +167,12 @@ pub fn run_build_with_executor<E: Executor>(
 
     let should_checkpoint_clock = sync_report.pre_build_clock.is_some()
         && (db.watchman_clock.is_none()
-            || sync_report.stat_count > 0
-            || sync_report.watchman_changed_count > 64);
-    let mut db_dirty = should_checkpoint_clock || !db.has_file_states();
+            || sync_report.state_changed_count > 0
+            || sync_report.watchman_changed_count > 64
+            || !sync_report.invalidated_db_paths.is_empty());
+    let mut db_dirty = should_checkpoint_clock
+        || !db.has_file_states()
+        || (opts.use_digests && sync_report.state_changed_count > 0);
     if db_dirty {
         hfs.export_to_db(graph, db, &sync_report);
     }

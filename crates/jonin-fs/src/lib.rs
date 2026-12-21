@@ -6,7 +6,7 @@ use std::io;
 
 use jonin_graph::NodeId;
 
-pub use hashfs::{from_cached, manifests_fresh, to_cached, HashFs, SyncReport};
+pub use hashfs::{from_cached, manifests_fresh, to_cached, HashFs, SyncReport, SyncScope};
 pub use stat::{digest_path, stat_batch, stat_path};
 pub use watchman::{query_watchman, WatchmanDelta, WatchmanMode};
 

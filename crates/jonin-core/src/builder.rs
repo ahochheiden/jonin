@@ -8,8 +8,9 @@ use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
 use jonin_fs::{stat_path, to_cached, HashFs, SyncReport, WatchmanMode};
 use jonin_graph::{canonicalize_path, edge_flags, EdgeId, Graph, PoolId};
 use jonin_sched::{
-    compute_critical_path_weights, connect_from_auth, create_local_client_from_pool,
-    parse_makeflags, JobSlot, JobserverAuth, JobserverClient, JobserverPool, ReadyScheduler,
+    bucket_for_edge, compute_critical_path_weights, connect_from_auth,
+    create_local_client_from_pool, parse_makeflags, Bucket, JobSlot, JobserverAuth,
+    JobserverClient, JobserverPool, MemoryMonitor, ReadyScheduler,
 };
 use jonin_state::{
     compute_build_hash, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb, BuildRecord,
@@ -213,6 +214,21 @@ pub fn run_build_with_executor<E: Executor>(
     );
 
     let mut sched = ReadyScheduler::from_dirty_edges(graph, &plan.dirty_edges);
+    let mut buckets = vec![Bucket::Light; graph.edge_count()];
+    for &edge in &plan.dirty_edges {
+        let mut peak_rss = 0u64;
+        for &out_nid in graph.edge_all_outputs(edge) {
+            if let Some(rec) = db.get_record(graph.node_path(out_nid)) {
+                peak_rss = peak_rss.max(rec.peak_rss_bytes);
+            }
+        }
+        let prev_ms = edge_prev_elapsed_ms(graph, db, seed_log.as_ref(), edge);
+        buckets[edge.0 as usize] = bucket_for_edge(peak_rss, prev_ms);
+    }
+    let max_heavy_yellow = (parallelism / 4).max(1);
+    sched.set_edge_buckets(buckets, max_heavy_yellow);
+    let mut mem_monitor = MemoryMonitor::default();
+
     let mut total = plan.dirty_edges.len();
     let max_failures = if opts.keep_going == 0 {
         usize::MAX
@@ -230,6 +246,7 @@ pub fn run_build_with_executor<E: Executor>(
     let mut deps_updates: Vec<(String, i64, Vec<String>)> = Vec::new();
 
     while sched.remaining() > 0 && !interrupted() {
+        sched.pressure = mem_monitor.sample();
         while failures < max_failures && sched.has_ready() {
             let slot = if let Some(client) = jobserver_client.as_mut() {
                 let Some(s) = client.try_acquire() else {

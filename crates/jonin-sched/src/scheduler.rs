@@ -32,6 +32,9 @@ pub struct ReadyScheduler {
     pool_depths: Vec<u32>,
     pool_active: Vec<u32>,
     pool_ready: Vec<BinaryHeap<ReadyEntry>>,
+    edge_bucket: Vec<Bucket>,
+    active_heavy: usize,
+    max_heavy_yellow: usize,
     in_degree: Vec<u32>,
     had_changed_input: Vec<bool>,
     is_dirty: Vec<bool>,
@@ -75,12 +78,24 @@ impl ReadyScheduler {
             pool_depths,
             pool_active,
             pool_ready,
+            edge_bucket: vec![Bucket::Light; edge_count],
+            active_heavy: 0,
+            max_heavy_yellow: 1,
             in_degree,
             had_changed_input,
             is_dirty,
             remaining_dirty: dirty_edges.len(),
             total_active: 0,
         }
+    }
+
+    pub fn set_edge_buckets(&mut self, buckets: Vec<Bucket>, max_heavy_yellow: usize) {
+        self.edge_bucket = buckets;
+        self.max_heavy_yellow = max_heavy_yellow.max(1);
+    }
+
+    pub fn active_heavy_count(&self) -> usize {
+        self.active_heavy
     }
 
     pub fn remaining(&self) -> usize {
@@ -92,20 +107,72 @@ impl ReadyScheduler {
     }
 
     pub fn has_ready(&self) -> bool {
-        if self.pressure == MemoryPressure::Red {
+        if self.pressure == MemoryPressure::Red && self.total_active > 0 {
             return false;
         }
+        let skip_heavy = self.pressure == MemoryPressure::Yellow
+            && self.active_heavy >= self.max_heavy_yellow
+            && self.total_active > 0;
         self.pool_ready.iter().enumerate().any(|(p, heap)| {
-            !heap.is_empty()
-                && (self.pool_depths[p] == 0 || self.pool_active[p] < self.pool_depths[p])
+            if heap.is_empty()
+                || (self.pool_depths[p] > 0 && self.pool_active[p] >= self.pool_depths[p])
+            {
+                return false;
+            }
+            if !skip_heavy {
+                return true;
+            }
+            heap.iter()
+                .any(|entry| self.edge_bucket[entry.edge.0 as usize] != Bucket::Heavy)
         })
     }
 
-    /// Pop the highest weighted ready edge whose pool has capacity.
+    /// Pop the highest weighted ready edge whose pool has capacity, respecting
+    /// `MemoryPressure` bucketing when in `Yellow` or `Red`.
     pub fn pop_next(&mut self) -> Option<EdgeId> {
-        if self.pressure == MemoryPressure::Red {
+        if self.pressure == MemoryPressure::Red && self.total_active > 0 {
             return None;
         }
+        let skip_heavy = self.pressure == MemoryPressure::Yellow
+            && self.active_heavy >= self.max_heavy_yellow
+            && self.total_active > 0;
+
+        if skip_heavy {
+            let mut best_pool: Option<(usize, ReadyEntry)> = None;
+            for (p, heap) in self.pool_ready.iter().enumerate() {
+                let depth = self.pool_depths[p];
+                if depth > 0 && self.pool_active[p] >= depth {
+                    continue;
+                }
+                if let Some(&top) = heap
+                    .iter()
+                    .filter(|e| self.edge_bucket[e.edge.0 as usize] != Bucket::Heavy)
+                    .max()
+                {
+                    if best_pool.is_none_or(|(_, cur)| top > cur) {
+                        best_pool = Some((p, top));
+                    }
+                }
+            }
+            let (pool_idx, target) = best_pool?;
+            let mut deferred = Vec::new();
+            let mut popped = None;
+            while let Some(entry) = self.pool_ready[pool_idx].pop() {
+                if entry == target {
+                    popped = Some(entry);
+                    break;
+                }
+                deferred.push(entry);
+            }
+            for entry in deferred {
+                self.pool_ready[pool_idx].push(entry);
+            }
+            let entry = popped?;
+            self.pool_active[pool_idx] += 1;
+            self.total_active += 1;
+            return Some(entry.edge);
+        }
+
         let mut best_pool: Option<(usize, ReadyEntry)> = None;
         for (p, heap) in self.pool_ready.iter().enumerate() {
             let depth = self.pool_depths[p];
@@ -127,17 +194,27 @@ impl ReadyScheduler {
         let entry = self.pool_ready[pool_idx].pop()?;
         self.pool_active[pool_idx] += 1;
         self.total_active += 1;
+        if self.edge_bucket[entry.edge.0 as usize] == Bucket::Heavy {
+            self.active_heavy += 1;
+        }
         Some(entry.edge)
     }
 
-    /// Mark `edge` finished, release its pool slot, and enqueue newly unblocked dependents.
-    pub fn mark_finished(&mut self, graph: &Graph, edge: EdgeId) {
+    fn release_active(&mut self, graph: &Graph, edge: EdgeId) {
         let pool_idx = graph.edge_pool[edge.0 as usize].0 as usize;
         debug_assert!(self.pool_active[pool_idx] > 0);
         self.pool_active[pool_idx] -= 1;
         self.total_active -= 1;
+        if self.edge_bucket[edge.0 as usize] == Bucket::Heavy {
+            self.active_heavy = self.active_heavy.saturating_sub(1);
+        }
         self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
         self.is_dirty[edge.0 as usize] = false;
+    }
+
+    /// Mark `edge` finished, release its pool slot, and enqueue newly unblocked dependents.
+    pub fn mark_finished(&mut self, graph: &Graph, edge: EdgeId) {
+        self.release_active(graph, edge);
 
         visit_direct_dirty_dependents(graph, edge, &self.is_dirty, &mut |dep_edge| {
             let di = dep_edge.0 as usize;
@@ -166,12 +243,7 @@ impl ReadyScheduler {
     where
         F: FnMut(EdgeId) -> bool,
     {
-        let pool_idx = graph.edge_pool[edge.0 as usize].0 as usize;
-        debug_assert!(self.pool_active[pool_idx] > 0);
-        self.pool_active[pool_idx] -= 1;
-        self.total_active -= 1;
-        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
-        self.is_dirty[edge.0 as usize] = false;
+        self.release_active(graph, edge);
 
         let mut pruned = 0usize;
         let mut queue = vec![edge];
@@ -209,12 +281,7 @@ impl ReadyScheduler {
 
     /// Mark `edge` failed, release its pool slot, and prune transitive dirty dependents.
     pub fn mark_failed(&mut self, graph: &Graph, edge: EdgeId) {
-        let pool_idx = graph.edge_pool[edge.0 as usize].0 as usize;
-        debug_assert!(self.pool_active[pool_idx] > 0);
-        self.pool_active[pool_idx] -= 1;
-        self.total_active -= 1;
-        self.remaining_dirty = self.remaining_dirty.saturating_sub(1);
-        self.is_dirty[edge.0 as usize] = false;
+        self.release_active(graph, edge);
 
         let mut prune_stack = vec![edge];
         while let Some(cur) = prune_stack.pop() {
@@ -394,10 +461,11 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_red_pressure_pauses_dispatch() {
+    fn scheduler_red_pressure_pauses_dispatch_when_active() {
         let mut b = GraphBuilder::new(PathStyle::Posix);
         let a = b.intern_node("a");
-        let e = b
+        let c = b.intern_node("c");
+        let e0 = b
             .add_edge(EdgeSpec {
                 rule: RuleId::PHONY,
                 scope: ScopeId::ROOT,
@@ -411,12 +479,75 @@ mod tests {
                 implicit_outputs: &[],
                 validations: &[],
             })
-            .expect("edge");
+            .expect("e0");
+        let e1 = b
+            .add_edge(EdgeSpec {
+                rule: RuleId::PHONY,
+                scope: ScopeId::ROOT,
+                pool: PoolId::DEFAULT,
+                flags: 0,
+                bindings: BindingRange::EMPTY,
+                explicit_inputs: &[],
+                implicit_inputs: &[],
+                order_only_inputs: &[],
+                explicit_outputs: &[c],
+                implicit_outputs: &[],
+                validations: &[],
+            })
+            .expect("e1");
         let graph = b.finish();
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[e]);
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[e0, e1]);
         sched.pressure = MemoryPressure::Red;
+        // Never deadlocks when 0 jobs are active, then pauses until active drops back to 0.
+        assert_eq!(sched.pop_next(), Some(e0));
         assert_eq!(sched.pop_next(), None);
         sched.pressure = MemoryPressure::Green;
-        assert_eq!(sched.pop_next(), Some(e));
+        assert_eq!(sched.pop_next(), Some(e1));
+    }
+
+    #[test]
+    fn scheduler_yellow_pressure_caps_heavy_and_runs_light() {
+        let mut b = GraphBuilder::new(PathStyle::Posix);
+        let r = b
+            .add_rule(String::from("r"), BindingRange::EMPTY)
+            .expect("rule");
+        let mut edges = Vec::new();
+        for i in 0..3 {
+            let out = b.intern_node(&format!("out{i}"));
+            let e = b
+                .add_edge(EdgeSpec {
+                    rule: r,
+                    scope: ScopeId::ROOT,
+                    pool: PoolId::DEFAULT,
+                    flags: 0,
+                    bindings: BindingRange::EMPTY,
+                    explicit_inputs: &[],
+                    implicit_inputs: &[],
+                    order_only_inputs: &[],
+                    explicit_outputs: &[out],
+                    implicit_outputs: &[],
+                    validations: &[],
+                })
+                .expect("edge");
+            edges.push(e);
+        }
+        let mut graph = b.finish();
+        graph.edge_weight[0] = 64;
+        graph.edge_weight[1] = 64;
+        graph.edge_weight[2] = 1;
+
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &edges);
+        sched.set_edge_buckets(vec![Bucket::Heavy, Bucket::Heavy, Bucket::Light], 1);
+        sched.pressure = MemoryPressure::Yellow;
+
+        assert_eq!(sched.pop_next(), Some(EdgeId(0)));
+        assert_eq!(sched.active_heavy_count(), 1);
+        // Second heavy edge is capped in Yellow, so light edge 2 runs instead.
+        assert_eq!(sched.pop_next(), Some(EdgeId(2)));
+        assert_eq!(sched.pop_next(), None);
+
+        sched.mark_finished(&graph, EdgeId(0));
+        assert_eq!(sched.active_heavy_count(), 0);
+        assert_eq!(sched.pop_next(), Some(EdgeId(1)));
     }
 }

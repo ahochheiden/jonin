@@ -614,14 +614,20 @@ pub fn run_build_with_executor<E: Executor>(
         println!("ninja: build stopped: {why}.");
     }
 
-    if !ninja_log_updates.is_empty() {
-        let log_path = opts.base_dir.join(".ninja_log");
-        let _ = NinjaLog::append_entries_v7(&log_path, &ninja_log_updates);
-    }
-
-    if !deps_updates.is_empty() {
-        let deps_path = opts.base_dir.join(".ninja_deps");
-        let _ = NinjaDepsLog::append_updates(&deps_path, &deps_updates);
+    let state_dir = resolve_state_dir(&opts.base_dir, graph);
+    let log_path = state_dir.join(".ninja_log");
+    let deps_path = state_dir.join(".ninja_deps");
+    let written = std::fs::create_dir_all(&state_dir)
+        .map_err(|err| (&state_dir, err))
+        .and_then(|()| {
+            NinjaLog::append_entries_v7(&log_path, &ninja_log_updates)
+                .map_err(|err| (&log_path, err))
+        })
+        .and_then(|()| {
+            NinjaDepsLog::append_updates(&deps_path, &deps_updates).map_err(|err| (&deps_path, err))
+        });
+    if let Err((path, err)) = written {
+        eprintln!("jonin: warning: writing {}: {err}", path.display());
     }
 
     if db_dirty {
@@ -929,6 +935,19 @@ fn resolve_build_path(base_dir: &Path, path: &str) -> PathBuf {
         p.to_path_buf()
     } else {
         base_dir.join(p)
+    }
+}
+
+/// Resolve the directory holding `.ninja_log`, `.ninja_deps`, and `.jonin_db`,
+/// honoring the top level `builddir` manifest variable when set.
+pub fn resolve_state_dir(base_dir: &Path, graph: &Graph) -> PathBuf {
+    if let Some(bd) = graph
+        .lookup_top_level_var("builddir")
+        .filter(|s| !s.is_empty())
+    {
+        resolve_build_path(base_dir, bd)
+    } else {
+        base_dir.to_path_buf()
     }
 }
 
@@ -1418,6 +1437,34 @@ mod tests {
         let r2 = run_build(&mut graph2, &mut db, &opts).expect("incremental dyndep build");
         assert_eq!(r2.failures, 0);
         assert_eq!(r2.edges_run, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_writes_ninja_logs_into_builddir() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-builddir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let manifest =
+            "builddir = state_out\nrule ok\n  command = echo ok > $out\nbuild out.txt: ok\ndefault out.txt\n";
+        let mut graph = parse_str(manifest).expect("parse");
+        assert_eq!(resolve_state_dir(&dir, &graph), dir.join("state_out"));
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r = run_build(&mut graph, &mut db, &opts).expect("build with builddir");
+        assert_eq!(r.failures, 0);
+        assert_eq!(r.edges_run, 1);
+        assert!(dir.join("state_out").join(".ninja_log").exists());
+        assert!(!dir.join(".ninja_log").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

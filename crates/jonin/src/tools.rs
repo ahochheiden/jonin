@@ -19,6 +19,12 @@ pub struct ToolContext<'a> {
     pub watchman_mode: WatchmanMode,
 }
 
+impl ToolContext<'_> {
+    fn state_dir(&self) -> &Path {
+        self.db_path.parent().unwrap_or(self.base_dir)
+    }
+}
+
 const TOOL_LIST: &[(&str, &str)] = &[
     ("clean", "clean built files"),
     (
@@ -94,16 +100,16 @@ pub fn dispatch_tool(
         "cleandead" => tool_cleandead(graph, db, ctx, out),
         "compdb" => tool_compdb(graph, ctx.base_dir, args, out),
         "compdb-targets" => tool_compdb_targets(graph, ctx.base_dir, args, out),
-        "deps" => tool_deps(graph, ctx.base_dir, args, out),
-        "recompact" => tool_recompact(graph, ctx.base_dir, out),
+        "deps" => tool_deps(graph, ctx.state_dir(), args, out),
+        "recompact" => tool_recompact(graph, ctx.state_dir(), out),
         "restat" => tool_restat(db, ctx, args, out),
         "inputs" => tool_inputs(graph, db, args, out),
         "commands" => tool_commands(graph, args, out),
         "query" => tool_query(graph, args, out),
         "graph" => tool_graph(graph, args, out),
-        "missingdeps" => tool_missingdeps(graph, ctx.base_dir, out),
+        "missingdeps" => tool_missingdeps(graph, ctx.state_dir(), out),
         "critpath" => tool_critpath(graph, db, ctx, args, out),
-        "trace" => tool_trace(ctx.base_dir, args, out),
+        "trace" => tool_trace(ctx.state_dir(), args, out),
         "watchman" => tool_watchman(graph, db, ctx, out),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -294,7 +300,7 @@ fn tool_cleandead(
     }
 
     let mut candidates: BTreeSet<String> = BTreeSet::new();
-    let log_path = ctx.base_dir.join(".ninja_log");
+    let log_path = ctx.state_dir().join(".ninja_log");
     if let Ok((log, LogLoadStatus::Loaded)) = NinjaLog::load(&log_path, false) {
         for path in log.entries.keys() {
             if !live_outputs.contains(path.as_str()) {
@@ -302,7 +308,7 @@ fn tool_cleandead(
             }
         }
     }
-    let deps_path = ctx.base_dir.join(".ninja_deps");
+    let deps_path = ctx.state_dir().join(".ninja_deps");
     if let Ok(Some(Ok(deps))) = NinjaDepsLog::load_file(&deps_path) {
         for &out_id in deps.deps_by_out.keys() {
             let path = &deps.paths[out_id as usize];
@@ -604,7 +610,7 @@ fn tool_restat(
     args: &[String],
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let log_path = ctx.base_dir.join(".ninja_log");
+    let log_path = ctx.state_dir().join(".ninja_log");
     let (mut log, status) = NinjaLog::load(&log_path, false)?;
     let filter: HashSet<&str> = args.iter().map(String::as_str).collect();
     let mut updated = 0usize;

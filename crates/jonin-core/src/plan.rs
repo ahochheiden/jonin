@@ -355,7 +355,7 @@ fn edge_dirty_reason(
     let mut effective_output_mtime = min_output_mtime;
     let requires_deps = graph.edge_flags[ei] & edge_flags::HAS_DEPS != 0;
     if let Some(rec) = db.get_record(primary_out) {
-        if rec.hash != BuildHash(0) {
+        if rec.hash != BuildHash(0) && !is_generator {
             expand_hash_command(graph, edge, cmd_scratch);
             let live_hash = compute_build_hash(
                 cmd_scratch,
@@ -896,6 +896,61 @@ mod tests {
         stale_db.import_ninja_logs(&stale_log, None);
 
         let dirty = compute_plan(&graph, &hfs, &stale_db, &[], true).expect("plan restat dirty");
+        assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_generator_ignores_command_change_and_missing_log() {
+        let dir = std::env::temp_dir().join(format!("jonin-plan-gen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("in.txt"), b"cfg").expect("write in.txt");
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("build.ninja"), b"# gen").expect("write build.ninja");
+
+        let manifest_v1 = "rule gen\n  command = gen --v1 $in $out\n  generator = 1\nbuild build.ninja: gen in.txt\ndefault build.ninja\n";
+        let g1 = parse_str(manifest_v1).expect("parse v1");
+        let mut db = BuildDb::new();
+        let mut hfs = HashFs::new(dir.clone(), g1.node_count(), false);
+        hfs.sync(&g1, &db, WatchmanMode::Off).expect("sync");
+
+        // No DB record yet, output newer than input -> generator rule stays clean.
+        let clean1 = compute_plan(&g1, &hfs, &db, &[], false).expect("clean no log");
+        assert_eq!(clean1.dirty_edges, Vec::<EdgeId>::new());
+
+        // Even with a BuildRecord for v1 command, changing command to v2 keeps generator clean.
+        let in_st = to_cached(
+            hfs.node_state(g1.find_node("in.txt").expect("in"))
+                .expect("st"),
+        );
+        let h1 = compute_build_hash(
+            "gen --v1 in.txt build.ninja",
+            ["build.ninja"],
+            [("in.txt", in_st)],
+            [],
+        );
+        db.insert_record(
+            "build.ninja",
+            BuildRecord {
+                hash: h1,
+                ..BuildRecord::default()
+            },
+        );
+        let manifest_v2 = "rule gen\n  command = gen --v2 $in $out\n  generator = 1\nbuild build.ninja: gen in.txt\ndefault build.ninja\n";
+        let g2 = parse_str(manifest_v2).expect("parse v2");
+        let mut hfs2 = HashFs::new(dir.clone(), g2.node_count(), false);
+        hfs2.sync(&g2, &db, WatchmanMode::Off).expect("sync 2");
+        let clean2 = compute_plan(&g2, &hfs2, &db, &[], false).expect("clean cmd change");
+        assert_eq!(clean2.dirty_edges, Vec::<EdgeId>::new());
+
+        // Touching input newer than output marks generator dirty.
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("in.txt"), b"cfg2").expect("edit in.txt");
+        let mut hfs3 = HashFs::new(dir.clone(), g2.node_count(), false);
+        hfs3.sync(&g2, &db, WatchmanMode::Off).expect("sync 3");
+        let dirty = compute_plan(&g2, &hfs3, &db, &[], false).expect("dirty input");
         assert_eq!(dirty.dirty_edges, vec![EdgeId(0)]);
 
         let _ = fs::remove_dir_all(&dir);

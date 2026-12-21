@@ -4,8 +4,8 @@ pub mod plan;
 pub mod status;
 
 pub use builder::{
-    check_manifest_needs_rebuild, guess_parallelism, run_build, run_build_with_executor,
-    BuildError, BuildSummary, RunOptions,
+    check_manifest_needs_rebuild, guess_parallelism, resolve_state_dir, run_build,
+    run_build_with_executor, BuildError, BuildSummary, RunOptions,
 };
 pub use jonin_exec::{ActionResult, ActionSpec, DepMode, Executor, LocalExecutor, TaskHandle};
 pub use jonin_fs::{

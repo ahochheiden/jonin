@@ -2,7 +2,9 @@ use std::fmt;
 
 use jonin_fs::HashFs;
 use jonin_graph::{edge_flags, EdgeId, Graph, NodeId};
-use jonin_state::{compute_build_hash, ninja_command_hash, BuildDb, BuildHash, DbPathId};
+use jonin_state::{
+    compute_build_hash, ninja_command_hash, BuildDb, BuildHash, BuildRecord, DbPathId,
+};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub fn collect_wanted_subgraph(
 /// Collect the deduplicated graph nodes and discovered DB dep path IDs referenced by `wanted_edges`.
 pub fn collect_sync_scope(
     graph: &Graph,
+    fs: &HashFs,
     db: &BuildDb,
     wanted_edges: &[EdgeId],
 ) -> (Vec<NodeId>, Vec<DbPathId>) {
@@ -77,7 +80,7 @@ pub fn collect_sync_scope(
             }
         }
         if let Some(&primary) = outputs.first() {
-            if let Some(rec) = db.get_record(graph.node_path(primary)) {
+            if let Some(rec) = node_record(graph, fs, db, primary) {
                 for &dep_id in db.record_dep_ids(rec) {
                     let idx = dep_id as usize;
                     if idx < dep_seen.len() && !dep_seen[idx] {
@@ -187,6 +190,15 @@ fn dirty_input(graph: &Graph, edge: EdgeId, is_dirty: &[bool]) -> Option<NodeId>
         })
 }
 
+pub(crate) fn node_record<'a>(
+    graph: &Graph,
+    fs: &HashFs,
+    db: &'a BuildDb,
+    node: NodeId,
+) -> Option<&'a BuildRecord> {
+    db.get_record_by_id(fs.node_db_path(graph, db, node)?)
+}
+
 fn dirty_discovered_dep(
     graph: &Graph,
     fs: &HashFs,
@@ -195,7 +207,7 @@ fn dirty_discovered_dep(
     is_dirty: &[bool],
 ) -> Option<NodeId> {
     let primary = graph.edge_all_outputs(edge).first()?;
-    let rec = db.get_record(graph.node_path(*primary))?;
+    let rec = node_record(graph, fs, db, *primary)?;
     db.record_dep_ids(rec)
         .iter()
         .filter_map(|&dep_id| fs.dep_node(dep_id))
@@ -388,7 +400,10 @@ fn edge_self_dirty_reason(
     let is_generator = graph.edge_flags[ei] & edge_flags::GENERATOR != 0;
     let mut effective_output_mtime = min_output_mtime;
     let requires_deps = graph.edge_flags[ei] & edge_flags::HAS_DEPS != 0;
-    if let Some(rec) = db.get_record(primary_out) {
+    if let Some(rec) = outputs
+        .first()
+        .and_then(|&out| node_record(graph, fs, db, out))
+    {
         if rec.hash != BuildHash(0) && !is_generator {
             expand_hash_command(graph, edge, cmd_scratch);
             let live_hash = compute_build_hash(

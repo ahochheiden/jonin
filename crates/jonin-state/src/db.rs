@@ -291,6 +291,10 @@ impl BuildDb {
         self.records.get(&id)
     }
 
+    pub fn get_record_by_id(&self, id: DbPathId) -> Option<&BuildRecord> {
+        self.records.get(&id)
+    }
+
     pub fn get_record_mut(&mut self, output: &str) -> Option<&mut BuildRecord> {
         let id = self.paths.get(output)?;
         self.records.get_mut(&id)

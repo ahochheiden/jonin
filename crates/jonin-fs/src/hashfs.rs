@@ -34,6 +34,28 @@ pub struct SyncScope<'a> {
 
 const UNKNOWN_NODE: u32 = u32::MAX;
 const NOT_A_NODE: u32 = u32::MAX - 1;
+const NOT_IN_DB: DbPathId = NOT_A_NODE;
+
+fn cached_node_state(
+    node_db_paths: &[DbPathId],
+    db: &BuildDb,
+    node: NodeId,
+    path: &str,
+) -> Option<CachedFileState> {
+    match node_db_paths.get(node.0 as usize) {
+        Some(&NOT_IN_DB) => None,
+        Some(&id) if id < NOT_IN_DB => db.get_file_state_by_id(id),
+        _ => db.get_file_state(path),
+    }
+}
+
+fn linked_node(db_path_nodes: &[u32], graph: &Graph, id: DbPathId, path: &str) -> Option<NodeId> {
+    match db_path_nodes.get(id as usize) {
+        Some(&NOT_A_NODE) => None,
+        Some(&node) if node < NOT_A_NODE => Some(NodeId(node)),
+        _ => graph.find_node(path),
+    }
+}
 
 #[derive(Debug)]
 pub struct ExtraStates {
@@ -131,15 +153,35 @@ impl HashFs {
         st
     }
 
-    pub fn compute_fingerprints(&mut self, graph: &Graph, db: &BuildDb) {
-        self.db_path_nodes = (0..db.path_count() as DbPathId)
+    pub fn link_paths(&mut self, graph: &Graph, db: &mut BuildDb) {
+        let found: Vec<DbPathId> = (0..graph.node_count() as u32)
             .into_par_iter()
-            .map(|id| {
-                graph
-                    .find_node(db.path_str(id))
-                    .map_or(NOT_A_NODE, |node| node.0)
+            .map(|node| {
+                db.find_path(graph.node_path(NodeId(node)))
+                    .unwrap_or(NOT_IN_DB)
             })
             .collect();
+        self.node_db_paths = found;
+        for (node, id) in self.node_db_paths.iter_mut().enumerate() {
+            if *id == NOT_IN_DB {
+                *id = db.intern_path(graph.node_path(NodeId(node as u32)));
+            }
+        }
+        self.db_path_nodes = vec![NOT_A_NODE; db.path_count()];
+        for (node, &id) in self.node_db_paths.iter().enumerate() {
+            self.db_path_nodes[id as usize] = node as u32;
+        }
+    }
+
+    pub fn node_db_path(&self, graph: &Graph, db: &BuildDb, node: NodeId) -> Option<DbPathId> {
+        match self.node_db_paths.get(node.0 as usize) {
+            Some(&id) if id < NOT_IN_DB => Some(id),
+            _ => db.find_path(graph.node_path(node)),
+        }
+    }
+
+    pub fn compute_fingerprints(&mut self, graph: &Graph, db: &BuildDb) {
+        self.db_path_nodes.resize(db.path_count(), UNKNOWN_NODE);
         self.node_fingerprints = self
             .node_states
             .par_iter()
@@ -366,7 +408,8 @@ impl HashFs {
                         &mut has_parent_rel_nodes,
                     );
                     if covered {
-                        if let Some(cached) = db.get_file_state(path) {
+                        if let Some(cached) = cached_node_state(&self.node_db_paths, db, nid, path)
+                        {
                             self.node_states[nid.0 as usize] = Some(from_cached(cached));
                         } else {
                             to_stat_nodes.push((nid, path));
@@ -378,7 +421,7 @@ impl HashFs {
 
                 for &dep_id in sc.wanted_db_paths {
                     let path = db.path_str(dep_id);
-                    if let Some(nid) = graph.find_node(path) {
+                    if let Some(nid) = linked_node(&self.db_path_nodes, graph, dep_id, path) {
                         if wanted_node_mask[nid.0 as usize] {
                             dep_to_node.push((dep_id, nid));
                             continue;
@@ -478,6 +521,7 @@ impl HashFs {
                 }
             } else {
                 let mut matched_in_graph = 0usize;
+                let node_db_paths = &self.node_db_paths;
                 for (n, slot) in self
                     .node_states
                     .iter_mut()
@@ -495,7 +539,7 @@ impl HashFs {
                         &mut has_parent_rel_nodes,
                     );
                     if covered {
-                        if let Some(cached) = db.get_file_state(path) {
+                        if let Some(cached) = cached_node_state(node_db_paths, db, nid, path) {
                             *slot = Some(from_cached(cached));
                             matched_in_graph += 1;
                         } else {
@@ -508,7 +552,7 @@ impl HashFs {
 
                 if matched_in_graph < db.file_state_count() {
                     for (db_id, path, cached) in db.iter_file_states_with_ids() {
-                        if let Some(nid) = graph.find_node(path) {
+                        if let Some(nid) = linked_node(&self.db_path_nodes, graph, db_id, path) {
                             dep_to_node.push((db_id, nid));
                             continue;
                         }
@@ -596,9 +640,10 @@ impl HashFs {
                 let paths: Vec<&str> = to_stat_nodes.iter().map(|&(_, p)| p).collect();
                 let stats = stat_batch(&self.base_dir, &paths);
                 report.stat_count += stats.len();
-                let entries = to_stat_nodes
-                    .into_iter()
-                    .map(|(nid, path)| (nid, path, db.get_file_state(path)));
+                let entries = to_stat_nodes.into_iter().map(|(nid, path)| {
+                    let cached = cached_node_state(&self.node_db_paths, db, nid, path);
+                    (nid, path, cached)
+                });
                 for (nid, st) in self.settle_states(entries, stats, &mut report) {
                     self.node_states[nid.0 as usize] = Some(st);
                 }
@@ -638,7 +683,10 @@ impl HashFs {
                     .wanted_nodes
                     .iter()
                     .zip(node_paths.iter())
-                    .map(|(&nid, &path)| (nid, path, db.get_file_state(path)));
+                    .map(|(&nid, &path)| {
+                        let cached = cached_node_state(&self.node_db_paths, db, nid, path);
+                        (nid, path, cached)
+                    });
                 for (nid, st) in self.settle_states(entries, node_stats, &mut report) {
                     self.node_states[nid.0 as usize] = Some(st);
                 }
@@ -648,7 +696,7 @@ impl HashFs {
                 let mut extra_db: Vec<(DbPathId, &str)> = Vec::new();
                 for &dep_id in sc.wanted_db_paths {
                     let path = db.path_str(dep_id);
-                    if let Some(nid) = graph.find_node(path) {
+                    if let Some(nid) = linked_node(&self.db_path_nodes, graph, dep_id, path) {
                         if let Some(st) = self.node_states[nid.0 as usize] {
                             self.db_path_states[dep_id as usize] = Some(st);
                             continue;
@@ -676,10 +724,11 @@ impl HashFs {
             .collect();
         let node_stats = stat_batch(&self.base_dir, &node_paths);
         report.stat_count += node_stats.len();
-        let entries = node_paths
-            .iter()
-            .enumerate()
-            .map(|(i, &path)| (i, path, db.get_file_state(path)));
+        let entries = node_paths.iter().enumerate().map(|(i, &path)| {
+            let node = NodeId(i as u32);
+            let cached = cached_node_state(&self.node_db_paths, db, node, path);
+            (i, path, cached)
+        });
         for (i, st) in self.settle_states(entries, node_stats, &mut report) {
             self.node_states[i] = Some(st);
         }
@@ -687,7 +736,7 @@ impl HashFs {
         let mut extra_db_ids: Vec<DbPathId> = Vec::new();
         for dep_id in db.iter_all_discovered_dep_ids() {
             let path = db.path_str(dep_id);
-            if let Some(nid) = graph.find_node(path) {
+            if let Some(nid) = linked_node(&self.db_path_nodes, graph, dep_id, path) {
                 self.db_path_states[dep_id as usize] = self.node_states[nid.0 as usize];
             } else {
                 extra_db_ids.push(dep_id);
@@ -732,7 +781,7 @@ impl HashFs {
             .resize(self.node_states.len(), UNKNOWN_NODE);
         for (i, state) in self.node_states.iter().enumerate() {
             if let Some(st) = *state {
-                if self.node_db_paths[i] == UNKNOWN_NODE {
+                if self.node_db_paths[i] >= NOT_IN_DB {
                     self.node_db_paths[i] = db.intern_path(graph.node_path(NodeId(i as u32)));
                 }
                 db.set_file_state_by_id(self.node_db_paths[i], to_cached(st));
@@ -1073,6 +1122,47 @@ mod tests {
         assert_eq!(db.get_file_state("a.c"), Some(to_cached(changed)));
         assert!(db.get_file_state("x.h").is_some_and(|st| st.exists));
         assert!(db.get_file_state("y.h").is_some_and(|st| st.exists));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hashfs_linked_paths_match_lookups_by_path() {
+        let dir = std::env::temp_dir().join(format!("jonin-hashfs-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.c"), b"a").expect("write a.c");
+        fs::write(dir.join("b.c"), b"b").expect("write b.c");
+
+        let mut b = GraphBuilder::new(PathStyle::NATIVE);
+        let a = b.intern_node("a.c");
+        let other = b.intern_node("b.c");
+        let graph = b.finish();
+
+        let mut db = BuildDb::new();
+        let mut seed = HashFs::new(dir.clone(), graph.node_count(), false);
+        let report = seed.apply_sync_roots_scoped(&graph, &db, &[], None);
+        seed.export_to_db(&graph, &mut db, &report);
+        let header = db.intern_path("x.h");
+        db.remove_file_state("b.c");
+
+        let mut linked = HashFs::new(dir.clone(), graph.node_count(), false);
+        linked.link_paths(&graph, &mut db);
+        assert_eq!(linked.node_db_path(&graph, &db, a), db.find_path("a.c"));
+        assert_eq!(
+            linked.dep_node(db.find_path("a.c").expect("a.c id")),
+            Some(a)
+        );
+        assert_eq!(linked.dep_node(header), None);
+
+        let mut plain = HashFs::new(dir.clone(), graph.node_count(), false);
+        let linked_report = linked.apply_sync_roots_scoped(&graph, &db, &[], None);
+        let plain_report = plain.apply_sync_roots_scoped(&graph, &db, &[], None);
+        assert_eq!(linked_report, plain_report);
+        for node in [a, other] {
+            assert_eq!(linked.node_state(node), plain.node_state(node));
+            assert!(linked.node_state(node).is_some_and(|st| st.exists));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

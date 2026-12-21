@@ -27,7 +27,7 @@ use crate::events::{EventEmitter, EventFormat, FinishEvent, StartEvent};
 use crate::interrupt::interrupted;
 use crate::plan::{
     collect_sync_scope, collect_wanted_subgraph, compute_plan_for_edges, digested_outputs,
-    expand_hash_command, is_edge_self_clean, phony_alias_inputs, BuildPlan, PlanError,
+    expand_hash_command, is_edge_self_clean, node_record, phony_alias_inputs, BuildPlan, PlanError,
 };
 use crate::status::{ActiveTaskDisplay, ProgressSnapshot, StatusPrinter};
 
@@ -154,11 +154,12 @@ pub fn run_build_with_executor<E: Executor>(
 
     let plan_start = Instant::now();
     let wanted_edges = collect_wanted_subgraph(graph, &opts.targets).map_err(BuildError::Plan)?;
-    let (wanted_nodes, wanted_db_paths) = collect_sync_scope(graph, db, &wanted_edges);
+    let mut hfs = HashFs::new(opts.base_dir.clone(), graph.node_count(), opts.use_digests);
+    hfs.link_paths(graph, db);
+    let (wanted_nodes, wanted_db_paths) = collect_sync_scope(graph, &hfs, db, &wanted_edges);
     let pre_plan_elapsed = plan_start.elapsed();
 
     let sync_start = Instant::now();
-    let mut hfs = HashFs::new(opts.base_dir.clone(), graph.node_count(), opts.use_digests);
     let scope = SyncScope {
         wanted_nodes: &wanted_nodes,
         wanted_db_paths: &wanted_db_paths,
@@ -220,7 +221,7 @@ pub fn run_build_with_executor<E: Executor>(
 
     let seed_log = load_seed_weights(graph, opts)?;
     compute_critical_path_weights(graph, &plan.wanted_edges, opts.edge_weighting, |g, edge| {
-        edge_prev_elapsed_ms(g, db, seed_log.as_ref(), edge)
+        edge_prev_elapsed_ms(g, &hfs, db, seed_log.as_ref(), edge)
     });
 
     if opts.dry_run {
@@ -281,11 +282,11 @@ pub fn run_build_with_executor<E: Executor>(
     for &edge in &plan.dirty_edges {
         let mut peak_rss = 0u64;
         for &out_nid in graph.edge_all_outputs(edge) {
-            if let Some(rec) = db.get_record(graph.node_path(out_nid)) {
+            if let Some(rec) = node_record(graph, &hfs, db, out_nid) {
                 peak_rss = peak_rss.max(rec.peak_rss_bytes);
             }
         }
-        let prev_ms = edge_prev_elapsed_ms(graph, db, seed_log.as_ref(), edge);
+        let prev_ms = edge_prev_elapsed_ms(graph, &hfs, db, seed_log.as_ref(), edge);
         buckets[edge.0 as usize] = bucket_for_edge(peak_rss, prev_ms);
     }
     let max_heavy_yellow = (parallelism / 4).max(1);
@@ -956,15 +957,20 @@ fn load_seed_weights(graph: &Graph, opts: &RunOptions) -> Result<Option<NinjaLog
     }
 }
 
-fn edge_prev_elapsed_ms(graph: &Graph, db: &BuildDb, seed: Option<&NinjaLog>, edge: EdgeId) -> i64 {
+fn edge_prev_elapsed_ms(
+    graph: &Graph,
+    hfs: &HashFs,
+    db: &BuildDb,
+    seed: Option<&NinjaLog>,
+    edge: EdgeId,
+) -> i64 {
     for &out_node in graph.edge_all_outputs(edge) {
-        let path = graph.node_path(out_node);
-        if let Some(rec) = db.get_record(path) {
+        if let Some(rec) = node_record(graph, hfs, db, out_node) {
             if rec.duration_ms > 0 {
                 return i64::from(rec.duration_ms);
             }
         }
-        if let Some(entry) = seed.and_then(|s| s.lookup(path)) {
+        if let Some(entry) = seed.and_then(|s| s.lookup(graph.node_path(out_node))) {
             return i64::from(entry.elapsed_ms());
         }
     }

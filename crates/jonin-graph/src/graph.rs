@@ -5,7 +5,9 @@ use hashbrown::HashMap;
 use crate::binding::{append_shell_escaped, BindingRange, BindingStore};
 use crate::eval::{EvalSpan, TokenKind};
 use crate::id::{edge_flags, EdgeId, NodeId, OptionalEdgeId, PoolId, RuleId, ScopeId};
-use crate::path::{canonicalize_path, PathArena, PathStyle};
+use crate::path::{
+    canonicalize_path, canonicalize_path_with_slash_bits, decanonicalize_path, PathArena, PathStyle,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphError {
@@ -137,6 +139,10 @@ impl Graph {
         self.paths.path(id)
     }
 
+    pub fn node_path_decanonicalized(&self, id: NodeId) -> std::borrow::Cow<'_, str> {
+        decanonicalize_path(self.paths.path(id), self.paths.slash_bits(id))
+    }
+
     pub fn find_node(&self, path: &str) -> Option<NodeId> {
         let canonical = canonicalize_path(path, self.path_style);
         self.paths.get(&canonical)
@@ -228,7 +234,8 @@ impl Graph {
                     if i > 0 {
                         out.push(' ');
                     }
-                    append_shell_escaped(self.node_path(node), posix, out);
+                    let path = self.node_path_decanonicalized(node);
+                    append_shell_escaped(&path, posix, out);
                 }
                 return true;
             }
@@ -237,7 +244,8 @@ impl Graph {
                     if i > 0 {
                         out.push('\n');
                     }
-                    append_shell_escaped(self.node_path(node), posix, out);
+                    let path = self.node_path_decanonicalized(node);
+                    append_shell_escaped(&path, posix, out);
                 }
                 return true;
             }
@@ -246,7 +254,8 @@ impl Graph {
                     if i > 0 {
                         out.push(' ');
                     }
-                    append_shell_escaped(self.node_path(node), posix, out);
+                    let path = self.node_path_decanonicalized(node);
+                    append_shell_escaped(&path, posix, out);
                 }
                 return true;
             }
@@ -389,11 +398,14 @@ impl GraphBuilder {
     }
 
     pub fn intern_node(&mut self, path: &str) -> NodeId {
-        let canonical = canonicalize_path(path, self.path_style);
+        let (canonical, slash_bits) = canonicalize_path_with_slash_bits(path, self.path_style);
         let (id, inserted) = self.paths.intern(&canonical);
         if inserted {
             self.node_in_edge.push(OptionalEdgeId::NONE);
             self.node_flags.push(0);
+            if slash_bits != 0 {
+                self.paths.set_slash_bits(id, slash_bits);
+            }
         }
         id
     }

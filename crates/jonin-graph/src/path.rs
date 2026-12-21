@@ -20,18 +20,26 @@ impl PathStyle {
 }
 
 pub fn canonicalize_path(path: &str, style: PathStyle) -> Cow<'_, str> {
+    canonicalize_path_with_slash_bits(path, style).0
+}
+
+pub fn canonicalize_path_with_slash_bits(path: &str, style: PathStyle) -> (Cow<'_, str>, u64) {
     if is_already_canonical(path, style) {
-        return Cow::Borrowed(path);
+        return (Cow::Borrowed(path), 0);
     }
     let mut out = String::with_capacity(path.len());
-    canonicalize_into(path, style, &mut out);
-    Cow::Owned(out)
+    let bits = canonicalize_into_with_slash_bits(path, style, &mut out);
+    (Cow::Owned(out), bits)
 }
 
 pub fn canonicalize_into(path: &str, style: PathStyle, out: &mut String) {
+    let _ = canonicalize_into_with_slash_bits(path, style, out);
+}
+
+pub fn canonicalize_into_with_slash_bits(path: &str, style: PathStyle, out: &mut String) -> u64 {
     out.clear();
     if path.is_empty() {
-        return;
+        return 0;
     }
 
     let bytes = path.as_bytes();
@@ -50,7 +58,7 @@ pub fn canonicalize_into(path: &str, style: PathStyle, out: &mut String) {
         out.push(':');
         pos = 2;
         if pos < bytes.len() && is_sep(bytes[pos]) {
-            out.push('/');
+            out.push(bytes[pos] as char);
             is_absolute = true;
             while pos < bytes.len() && is_sep(bytes[pos]) {
                 pos += 1;
@@ -62,7 +70,8 @@ pub fn canonicalize_into(path: &str, style: PathStyle, out: &mut String) {
         && is_sep(bytes[0])
         && is_sep(bytes[1])
     {
-        out.push_str("//");
+        out.push(bytes[0] as char);
+        out.push(bytes[1] as char);
         pos = 2;
         while pos < bytes.len() && is_sep(bytes[pos]) {
             pos += 1;
@@ -70,7 +79,7 @@ pub fn canonicalize_into(path: &str, style: PathStyle, out: &mut String) {
         is_absolute = true;
         prefix_len = out.len();
     } else if is_sep(bytes[0]) {
-        out.push('/');
+        out.push(bytes[0] as char);
         is_absolute = true;
         while pos < bytes.len() && is_sep(bytes[pos]) {
             pos += 1;
@@ -80,6 +89,7 @@ pub fn canonicalize_into(path: &str, style: PathStyle, out: &mut String) {
 
     let mut component_starts: Vec<usize> = Vec::new();
     let mut leading_parents = 0usize;
+    let mut pending_sep: char = '/';
 
     while pos < bytes.len() {
         let start = pos;
@@ -87,38 +97,85 @@ pub fn canonicalize_into(path: &str, style: PathStyle, out: &mut String) {
             pos += 1;
         }
         let comp = &path[start..pos];
+        let sep_after = if pos < bytes.len() {
+            bytes[pos] as char
+        } else {
+            '/'
+        };
         while pos < bytes.len() && is_sep(bytes[pos]) {
             pos += 1;
         }
 
         if comp.is_empty() || comp == "." {
+            pending_sep = sep_after;
             continue;
         }
         if comp == ".." {
             if let Some(prev_start) = component_starts.pop() {
                 out.truncate(prev_start);
             } else if !is_absolute {
-                if out.len() > prefix_len && !out.ends_with('/') {
-                    out.push('/');
+                if out.len() > prefix_len && !out.ends_with('/') && !out.ends_with('\\') {
+                    out.push(pending_sep);
                 }
                 out.push_str("..");
                 leading_parents += 1;
             }
+            pending_sep = sep_after;
             continue;
         }
 
-        let need_sep = out.len() > prefix_len && !out.ends_with('/');
+        let need_sep = out.len() > prefix_len && !out.ends_with('/') && !out.ends_with('\\');
         let saved = out.len();
         if need_sep {
-            out.push('/');
+            out.push(pending_sep);
         }
         out.push_str(comp);
         component_starts.push(saved);
+        pending_sep = sep_after;
     }
 
     if out.is_empty() && leading_parents == 0 {
         out.push('.');
     }
+
+    if style != PathStyle::Windows {
+        return 0;
+    }
+
+    let mut bits = 0u64;
+    let mut mask = 1u64;
+    // SAFETY: replacing single ASCII byte '\\' with '/' preserves UTF-8 validity.
+    for b in unsafe { out.as_bytes_mut() } {
+        match *b {
+            b'\\' => {
+                bits |= mask;
+                *b = b'/';
+                mask = mask.wrapping_shl(1);
+            }
+            b'/' => {
+                mask = mask.wrapping_shl(1);
+            }
+            _ => {}
+        }
+    }
+    bits
+}
+
+pub fn decanonicalize_path(path: &str, slash_bits: u64) -> Cow<'_, str> {
+    if slash_bits == 0 {
+        return Cow::Borrowed(path);
+    }
+    let mut out = path.as_bytes().to_vec();
+    let mut mask = 1u64;
+    for b in &mut out {
+        if *b == b'/' {
+            if slash_bits & mask != 0 {
+                *b = b'\\';
+            }
+            mask = mask.wrapping_shl(1);
+        }
+    }
+    Cow::Owned(String::from_utf8(out).expect("ASCII slash replacement preserves UTF-8"))
 }
 
 fn is_already_canonical(path: &str, style: PathStyle) -> bool {
@@ -208,6 +265,7 @@ pub(crate) fn hash_bytes(mut bytes: &[u8]) -> u64 {
 pub struct PathArena {
     text: String,
     ends: Vec<u32>,
+    slash_bits: Vec<u64>,
     index: OnceLock<HashTable<NodeId>>,
 }
 
@@ -216,6 +274,7 @@ impl PathArena {
         Self {
             text: String::with_capacity(byte_capacity),
             ends: Vec::with_capacity(node_capacity),
+            slash_bits: Vec::new(),
             index: OnceLock::from(HashTable::with_capacity(node_capacity)),
         }
     }
@@ -236,10 +295,30 @@ impl PathArena {
         &self.ends
     }
 
+    pub fn raw_slash_bits(&self) -> &[u64] {
+        &self.slash_bits
+    }
+
+    pub fn slash_bits(&self, id: NodeId) -> u64 {
+        self.slash_bits.get(id.0 as usize).copied().unwrap_or(0)
+    }
+
+    pub fn set_slash_bits(&mut self, id: NodeId, bits: u64) {
+        if bits == 0 && self.slash_bits.is_empty() {
+            return;
+        }
+        let idx = id.0 as usize;
+        if idx >= self.slash_bits.len() {
+            self.slash_bits.resize(idx + 1, 0);
+        }
+        self.slash_bits[idx] = bits;
+    }
+
     pub fn from_raw(bytes: Vec<u8>, ends: Vec<u32>) -> Self {
         Self {
             text: String::from_utf8(bytes).expect("node paths are valid UTF-8"),
             ends,
+            slash_bits: Vec::new(),
             index: OnceLock::new(),
         }
     }
@@ -385,5 +464,20 @@ mod tests {
         assert_eq!(arena.path(b), "src/b.cpp");
         assert_eq!(arena.get("src/b.cpp"), Some(b));
         assert_eq!(arena.get("src/missing.cpp"), None);
+    }
+
+    #[test]
+    fn windows_slash_bits_roundtrip() {
+        let (canon, bits) =
+            canonicalize_path_with_slash_bits(r"D:\src\dir/file.cc", PathStyle::Windows);
+        assert_eq!(canon, "D:/src/dir/file.cc");
+        assert_eq!(decanonicalize_path(&canon, bits), r"D:\src\dir/file.cc");
+
+        let (canon2, bits2) = canonicalize_path_with_slash_bits("src/clean.cc", PathStyle::Windows);
+        assert_eq!(bits2, 0);
+        assert!(matches!(
+            decanonicalize_path(&canon2, bits2),
+            Cow::Borrowed("src/clean.cc")
+        ));
     }
 }

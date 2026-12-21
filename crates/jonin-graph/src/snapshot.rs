@@ -12,7 +12,7 @@ use crate::id::{EdgeId, NodeId, OptionalEdgeId, PoolId, RuleId, ScopeId, VarId};
 use crate::path::{PathArena, PathStyle};
 
 pub const MAGIC: [u8; 8] = *b"JONIN_G\0";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const HEADER_BYTES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +65,18 @@ pub fn encode_snapshot(graph: &Graph) -> Vec<u8> {
 
     w.byte_slice(graph.paths.raw_bytes());
     w.u32_slice(graph.paths.raw_ends());
+    let non_zero_slash: Vec<(u32, u64)> = graph
+        .paths
+        .raw_slash_bits()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b != 0).then_some((i as u32, b)))
+        .collect();
+    w.u32(non_zero_slash.len() as u32);
+    for (nid, bits) in non_zero_slash {
+        w.u32(nid);
+        w.u64(bits);
+    }
 
     w.byte_slice(graph.bindings.vars.raw_bytes());
     w.u32_slice(graph.bindings.vars.raw_ends());
@@ -192,8 +204,19 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Graph, SnapshotError> {
     let path_bytes = r.byte_vec()?;
     let path_ends = r.u32_vec()?;
     validate_arena_ends(&path_bytes, &path_ends)?;
-    let paths = PathArena::from_raw(path_bytes, path_ends);
+    let mut paths = PathArena::from_raw(path_bytes, path_ends);
     let node_count = paths.len();
+    let slash_count = r.u32()? as usize;
+    for _ in 0..slash_count {
+        let nid = r.u32()?;
+        if nid as usize >= node_count {
+            return Err(SnapshotError::InvalidData(
+                "slash bits node id out of bounds",
+            ));
+        }
+        let bits = r.u64()?;
+        paths.set_slash_bits(NodeId(nid), bits);
+    }
 
     let var_bytes = r.byte_vec()?;
     let var_ends = r.u32_vec()?;
@@ -575,6 +598,10 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     fn bytes(&mut self, slice: &[u8]) {
         self.buf.extend_from_slice(slice);
     }
@@ -624,6 +651,12 @@ impl<'a> Reader<'a> {
         let mut arr = [0u8; 2];
         arr.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(arr))
+    }
+
+    fn u64(&mut self) -> Result<u64, SnapshotError> {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(arr))
     }
 
     fn u32(&mut self) -> Result<u32, SnapshotError> {

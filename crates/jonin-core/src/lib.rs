@@ -8,12 +8,12 @@ pub use builder::{
 };
 pub use jonin_exec::{ActionResult, ActionSpec, DepMode, Executor, LocalExecutor, TaskHandle};
 pub use jonin_fs::{
-    from_cached, manifests_fresh, stat_path, to_cached, Digest, FileState, FsView, HashFs,
-    SyncReport, WatchmanDelta, WatchmanMode,
+    from_cached, manifests_fresh, query_watchman, stat_path, to_cached, Digest, FileState, FsView,
+    HashFs, SyncReport, WatchmanDelta, WatchmanMode,
 };
 pub use jonin_graph::{
-    decode_snapshot, encode_snapshot, read_snapshot, write_snapshot, EdgeId, Graph, NodeId, PoolId,
-    RuleId, ScopeId, SnapshotError,
+    decode_snapshot, edge_flags, encode_snapshot, read_snapshot, write_snapshot, EdgeId, Graph,
+    NodeId, PoolId, RuleId, ScopeId, SnapshotError,
 };
 pub use jonin_parse::{parse_file, parse_str, ParseError};
 pub use jonin_sched::{

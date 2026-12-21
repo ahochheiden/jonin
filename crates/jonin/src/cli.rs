@@ -73,10 +73,27 @@ pub struct Cli {
     #[arg(short = 'n', long = "dry-run", help = "Dry run")]
     pub dry_run: bool,
 
-    #[arg(short = 'd', value_name = "MODE", action = ArgAction::Append, help = "Enable debugging")]
+    #[arg(
+        short = 'd',
+        value_name = "MODE",
+        action = ArgAction::Append,
+        help = "Enable debugging (use '-d list' to list modes)"
+    )]
     pub debug: Vec<String>,
 
-    #[arg(short = 'w', value_name = "FLAG", action = ArgAction::Append, help = "Adjust warnings")]
+    #[arg(
+        short = 't',
+        value_name = "TOOL",
+        help = "Run a subtool (use '-t list' to list subtools)"
+    )]
+    pub _tool_help: Option<String>,
+
+    #[arg(
+        short = 'w',
+        value_name = "FLAG",
+        action = ArgAction::Append,
+        help = "Adjust warnings (use '-w list' to list warnings)"
+    )]
     pub warn: Vec<String>,
 
     #[arg(
@@ -232,5 +249,14 @@ mod tests {
     fn cli_rejects_missing_tool_name() {
         let err = parse_args(["jonin", "-t"]).expect_err("missing tool name");
         assert!(err.to_string().contains("requires a tool name"));
+    }
+
+    #[test]
+    fn cli_help_documents_tool_debug_and_warn_lists() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("-t <TOOL>"));
+        assert!(help.contains("-d list"));
+        assert!(help.contains("-w list"));
     }
 }

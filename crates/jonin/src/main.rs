@@ -42,6 +42,16 @@ fn main() -> ExitCode {
         }
     }
 
+    if cli.debug.iter().any(|m| m == "list") {
+        print_debug_list();
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.warn.iter().any(|w| w == "list") {
+        print_warn_list();
+        return ExitCode::SUCCESS;
+    }
+
     let watchman_mode = match cli.watchman.as_str() {
         "auto" => WatchmanMode::Auto,
         "force" => WatchmanMode::Force,
@@ -303,6 +313,21 @@ fn print_load_stats(ms: f64, from_snapshot: bool, graph: &Graph) {
         graph.rule_count(),
         graph.pool_count(),
     );
+}
+
+fn print_debug_list() {
+    println!("debugging modes:");
+    println!("  stats        print operation counts/timing info");
+    println!("  explain      explain what caused a command to execute");
+    println!("  keepdepfile  don't delete depfiles after they're read by jonin");
+    println!("  keeprsp      don't delete @response files on success");
+    println!("multiple modes can be enabled via -d FOO -d BAR");
+}
+
+fn print_warn_list() {
+    println!("warning flags:");
+    println!("  dupbuild={{err,warn}}    multiple build lines for one output");
+    println!("  phonycycle={{err,warn}}  phony build statement references itself");
 }
 
 fn is_manifest_only_tool(name: &str) -> bool {

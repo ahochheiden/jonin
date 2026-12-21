@@ -13,6 +13,10 @@ use jonin_core::{
 };
 use tools::{print_tool_list, run_tool, ToolContext};
 
+#[cfg(not(target_os = "linux"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let parsed = match cli::parse_args(env::args()) {
         Ok(parsed) => parsed,

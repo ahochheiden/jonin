@@ -16,3 +16,6 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 jonin-core = { workspace = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+mimalloc = { workspace = true }

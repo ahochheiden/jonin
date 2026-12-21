@@ -23,7 +23,7 @@ use crate::plan::{
     compute_plan, digested_outputs, expand_hash_command, is_edge_self_clean, phony_alias_inputs,
     BuildPlan, PlanError,
 };
-use crate::status::{ProgressSnapshot, StatusPrinter};
+use crate::status::{ActiveTaskDisplay, ProgressSnapshot, StatusPrinter};
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -261,6 +261,7 @@ pub fn run_build_with_executor<E: Executor>(
 
     let mut in_flight_slots: HashMap<EdgeId, Option<JobSlot>> = HashMap::new();
     let mut in_flight_cmds: HashMap<EdgeId, String> = HashMap::new();
+    let mut in_flight_meta: HashMap<EdgeId, (Instant, String)> = HashMap::new();
     let mut edges_started = 0usize;
     let mut edges_run = 0usize;
     let mut failures = 0usize;
@@ -312,7 +313,26 @@ pub fn run_build_with_executor<E: Executor>(
                 eprintln!("jonin: error: submit failed: {err}");
             } else {
                 edges_started += 1;
+                if printer.is_multiline() {
+                    format_status_line(graph, edge, opts.verbose, &mut status_label);
+                    in_flight_meta.insert(edge, (Instant::now(), status_label.clone()));
+                }
             }
+        }
+
+        if printer.is_multiline() {
+            render_multiline_snapshot(
+                &mut printer,
+                &in_flight_meta,
+                ProgressSnapshot {
+                    started: edges_started,
+                    finished: edges_run,
+                    running: sched.active_count(),
+                    total,
+                    elapsed: build_start.elapsed(),
+                },
+                false,
+            );
         }
 
         if sched.active_count() == 0 {
@@ -329,6 +349,8 @@ pub fn run_build_with_executor<E: Executor>(
         let poll_timeout =
             if jobserver_client.is_some() && sched.has_ready() && failures < max_failures {
                 Some(Duration::from_millis(10))
+            } else if printer.is_multiline() {
+                Some(Duration::from_millis(100))
             } else {
                 None
             };
@@ -342,6 +364,7 @@ pub fn run_build_with_executor<E: Executor>(
                 in_flight_slots.remove(&edge);
                 continue;
             }
+            in_flight_meta.remove(&edge);
             if let (Some(client), Some(s)) = (
                 jobserver_client.as_mut(),
                 in_flight_slots.remove(&edge).flatten(),
@@ -525,6 +548,20 @@ pub fn run_build_with_executor<E: Executor>(
         }
     }
 
+    if printer.is_multiline() {
+        render_multiline_snapshot(
+            &mut printer,
+            &in_flight_meta,
+            ProgressSnapshot {
+                started: edges_started,
+                finished: edges_run,
+                running: 0,
+                total,
+                elapsed: build_start.elapsed(),
+            },
+            true,
+        );
+    }
     printer.finish();
     drop(jobserver_client);
     drop(pool);
@@ -731,6 +768,24 @@ fn edge_prev_elapsed_ms(graph: &Graph, db: &BuildDb, seed: Option<&NinjaLog>, ed
         }
     }
     -1
+}
+
+fn render_multiline_snapshot(
+    printer: &mut StatusPrinter,
+    in_flight_meta: &HashMap<EdgeId, (Instant, String)>,
+    snap: ProgressSnapshot,
+    force: bool,
+) {
+    let now = Instant::now();
+    let mut active: Vec<ActiveTaskDisplay<'_>> = in_flight_meta
+        .values()
+        .map(|(started, label)| ActiveTaskDisplay {
+            label: label.as_str(),
+            elapsed: now.saturating_duration_since(*started),
+        })
+        .collect();
+    active.sort_by(|a, b| b.elapsed.cmp(&a.elapsed).then_with(|| a.label.cmp(b.label)));
+    printer.render_active(snap, &active, force);
 }
 
 fn format_status_line(graph: &Graph, edge: EdgeId, verbose: bool, out: &mut String) {

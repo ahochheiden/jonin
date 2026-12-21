@@ -31,7 +31,10 @@ pub use jonin_state::{
     NinjaDepsLog, NinjaLog, NinjaLogEntry,
 };
 pub use plan::{compute_plan, BuildPlan, DirtyReason, PlanError};
-pub use status::{format_status_prefix, ProgressSnapshot, StatusPrinter, DEFAULT_NINJA_STATUS};
+pub use status::{
+    format_status_prefix, render_multiline_frame, ActiveTaskDisplay, ProgressSnapshot,
+    StatusPrinter, DEFAULT_NINJA_STATUS, MAX_ACTIVE_LINES,
+};
 
 /// Ninja compatible version reported by `--version`.
 pub const COMPAT_NINJA_VERSION: &str = "1.14.0";

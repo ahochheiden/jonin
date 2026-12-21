@@ -22,6 +22,7 @@ use crate::plan::{
     compute_plan, digested_outputs, expand_hash_command, is_edge_self_clean, phony_alias_inputs,
     BuildPlan, PlanError,
 };
+use crate::status::{ProgressSnapshot, StatusPrinter};
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -174,14 +175,23 @@ pub fn run_build_with_executor<E: Executor>(
     });
 
     if opts.dry_run {
+        let mut printer = StatusPrinter::new(opts.quiet, true);
         let mut cmd = String::new();
         let total = plan.dirty_edges.len();
         for (i, &edge) in plan.dirty_edges.iter().enumerate() {
-            if !opts.quiet {
-                format_status_line(graph, edge, opts.verbose, &mut cmd);
-                println!("[{}/{total}] {cmd}", i + 1);
-            }
+            format_status_line(graph, edge, opts.verbose, &mut cmd);
+            printer.print_status(
+                ProgressSnapshot {
+                    started: i + 1,
+                    finished: i + 1,
+                    running: 0,
+                    total,
+                    elapsed: Duration::ZERO,
+                },
+                &cmd,
+            );
         }
+        printer.finish();
         return Ok(BuildSummary {
             plan,
             sync_report,
@@ -238,9 +248,12 @@ pub fn run_build_with_executor<E: Executor>(
 
     let mut in_flight_slots: HashMap<EdgeId, Option<JobSlot>> = HashMap::new();
     let mut in_flight_cmds: HashMap<EdgeId, String> = HashMap::new();
+    let mut edges_started = 0usize;
     let mut edges_run = 0usize;
     let mut failures = 0usize;
     let mut exit_code = 0i32;
+    let mut printer = StatusPrinter::new(opts.quiet, opts.verbose);
+    let mut status_label = String::new();
 
     let mut ninja_log_updates: Vec<NinjaLogEntry> = Vec::new();
     let mut deps_updates: Vec<(String, i64, Vec<String>)> = Vec::new();
@@ -282,7 +295,10 @@ pub fn run_build_with_executor<E: Executor>(
                 sched.mark_failed(graph, edge);
                 failures += 1;
                 exit_code = 1;
+                printer.flush_before_output();
                 eprintln!("jonin: error: submit failed: {err}");
+            } else {
+                edges_started += 1;
             }
         }
 
@@ -322,13 +338,20 @@ pub fn run_build_with_executor<E: Executor>(
             let cmd = in_flight_cmds.remove(&edge).unwrap_or_default();
             edges_run += 1;
 
-            if !opts.quiet {
-                let mut label = String::new();
-                format_status_line(graph, edge, opts.verbose, &mut label);
-                println!("[{edges_run}/{total}] {label}");
-            }
+            format_status_line(graph, edge, opts.verbose, &mut status_label);
+            printer.print_status(
+                ProgressSnapshot {
+                    started: edges_started,
+                    finished: edges_run,
+                    running: sched.active_count().saturating_sub(1),
+                    total,
+                    elapsed: build_start.elapsed(),
+                },
+                &status_label,
+            );
 
             if !res.output.is_empty() {
+                printer.flush_before_output();
                 let text = String::from_utf8_lossy(&res.output);
                 print!("{text}");
                 if !text.ends_with('\n') {
@@ -344,6 +367,7 @@ pub fn run_build_with_executor<E: Executor>(
                     db.remove_record(graph.node_path(primary));
                     db_dirty = true;
                 }
+                printer.flush_before_output();
                 let outs: Vec<&str> = graph
                     .edge_all_outputs(edge)
                     .iter()
@@ -461,6 +485,7 @@ pub fn run_build_with_executor<E: Executor>(
         }
     }
 
+    printer.finish();
     drop(jobserver_client);
     drop(pool);
 

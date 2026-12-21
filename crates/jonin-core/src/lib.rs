@@ -1,6 +1,7 @@
 pub mod builder;
 pub mod interrupt;
 pub mod plan;
+pub mod status;
 
 pub use builder::{
     check_manifest_needs_rebuild, guess_parallelism, run_build, run_build_with_executor,
@@ -28,6 +29,7 @@ pub use jonin_state::{
     NinjaDepsLog, NinjaLog, NinjaLogEntry,
 };
 pub use plan::{compute_plan, BuildPlan, DirtyReason, PlanError};
+pub use status::{format_status_prefix, ProgressSnapshot, StatusPrinter, DEFAULT_NINJA_STATUS};
 
 /// Ninja compatible version reported by `--version`.
 pub const COMPAT_NINJA_VERSION: &str = "1.14.0";

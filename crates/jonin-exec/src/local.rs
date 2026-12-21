@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use jonin_fs::{digest_path, stat_path};
 use jonin_graph::canonicalize_path;
-use jonin_state::{parse_depfile, parse_msvc_show_includes};
+use jonin_state::{file_fingerprint, parse_depfile, parse_msvc_show_includes, CachedFileState};
 
 use crate::{ActionResult, ActionSpec, DepMode, Executor, TaskHandle};
 
@@ -155,6 +155,7 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
                 stdout: Vec::new(),
                 stderr: format!("failed to write rspfile '{rsp_path}': {err}\n").into_bytes(),
                 discovered_deps: Vec::new(),
+                dep_fingerprints: Vec::new(),
                 output_states: Vec::new(),
                 duration: start.elapsed(),
                 peak_rss_bytes: 0,
@@ -219,12 +220,16 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
         }
     }
 
+    let mut dep_fingerprints = Vec::new();
     for dep in &mut discovered_deps {
         if let Cow::Owned(canon) = canonicalize_path(dep, spec.path_style) {
             *dep = canon;
         }
         if let Some(states) = &spec.dep_states {
-            let _ = states.get_or_stat(dep);
+            dep_fingerprints.push(states.get_or_stat(dep).map_or_else(
+                |_| file_fingerprint(dep, CachedFileState::default()),
+                |(_, fingerprint)| fingerprint,
+            ));
         }
     }
 
@@ -246,6 +251,7 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
         stdout,
         stderr,
         discovered_deps,
+        dep_fingerprints,
         output_states,
         duration: start.elapsed(),
         peak_rss_bytes,

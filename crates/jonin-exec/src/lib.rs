@@ -52,6 +52,7 @@ pub struct ActionResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub discovered_deps: Vec<String>,
+    pub dep_fingerprints: Vec<u64>,
     pub output_states: Vec<(NodeId, FileState)>,
     pub duration: Duration,
     pub peak_rss_bytes: u64,

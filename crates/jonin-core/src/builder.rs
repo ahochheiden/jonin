@@ -17,8 +17,8 @@ use jonin_sched::{
     JobserverClient, JobserverPool, MemoryMonitor, ReadyScheduler,
 };
 use jonin_state::{
-    compute_build_hash, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb, BuildRecord,
-    LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
+    compute_build_hash, file_fingerprint, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb,
+    BuildRecord, CachedFileState, DbPathId, LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
 };
 
 use crate::events::{EventEmitter, EventFormat, FinishEvent, StartEvent};
@@ -160,6 +160,7 @@ pub fn run_build_with_executor<E: Executor>(
     let sync_report = hfs
         .sync_scoped(graph, db, opts.watchman, Some(&scope))
         .map_err(|err| BuildError::Watchman(err.to_string()))?;
+    hfs.compute_fingerprints(graph, db);
     let sync_elapsed = sync_start.elapsed();
 
     let dirty_start = Instant::now();
@@ -536,8 +537,28 @@ pub fn run_build_with_executor<E: Executor>(
             let non_order_inputs = &graph.edge_all_inputs(edge)[..explicit_and_implicit];
 
             let canonical_deps = res.discovered_deps;
-            for dep in &canonical_deps {
-                let _ = hfs.stat_extra(dep);
+            let dep_ids: Vec<DbPathId> = canonical_deps
+                .iter()
+                .map(|dep| db.intern_path(dep))
+                .collect();
+            let mut dep_fingerprints = res.dep_fingerprints;
+            if dep_fingerprints.len() != canonical_deps.len() {
+                dep_fingerprints = canonical_deps
+                    .iter()
+                    .map(|dep| {
+                        hfs.stat_extra(dep).map_or_else(
+                            |_| file_fingerprint(dep, CachedFileState::default()),
+                            |(_, fingerprint)| fingerprint,
+                        )
+                    })
+                    .collect();
+            }
+            for (fingerprint, &dep_id) in dep_fingerprints.iter_mut().zip(&dep_ids) {
+                if let Some(node) = hfs.node_for_db_path(graph, db, dep_id) {
+                    if hfs.node_state(node).is_some() {
+                        *fingerprint = hfs.node_fingerprint(graph, node);
+                    }
+                }
             }
 
             let mut hash_cmd = String::new();
@@ -589,14 +610,8 @@ pub fn run_build_with_executor<E: Executor>(
                     .iter()
                     .chain(&alias_inputs)
                     .chain(digested_outputs(&hfs, outputs))
-                    .map(|&n| {
-                        let st = hfs.node_state(n).unwrap_or_default();
-                        (graph.node_path(n), to_cached(st))
-                    }),
-                canonical_deps.iter().map(|dep| {
-                    let st = hfs.path_state(graph, dep).unwrap_or_default();
-                    (dep.as_str(), to_cached(st))
-                }),
+                    .map(|&n| hfs.node_fingerprint(graph, n)),
+                dep_fingerprints,
             );
 
             if let Some(&primary_node) = outputs.first() {
@@ -605,20 +620,19 @@ pub fn run_build_with_executor<E: Executor>(
                     deps_updates.push((
                         primary_out.clone(),
                         unix_nanos_to_ninja_mtime(primary_out_mtime),
-                        canonical_deps.clone(),
+                        canonical_deps,
                     ));
                 }
-                db.insert_record_with_deps(
+                db.insert_record(
                     &primary_out,
                     BuildRecord {
                         hash: build_hash,
                         command_hash: cmd_hash,
                         output_mtime_nanos: primary_out_mtime,
-                        discovered_deps: Vec::new(),
+                        discovered_deps: dep_ids,
                         duration_ms: dur_ms,
                         peak_rss_bytes: res.peak_rss_bytes,
                     },
-                    &canonical_deps,
                 );
             }
 
@@ -1178,6 +1192,53 @@ mod tests {
             fs::read(dir.join("final.out")).expect("read final 2"),
             b"v2v1"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_tracks_discovered_deps_inside_and_outside_the_graph() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-deps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+        fs::write(dir.join("src.c"), b"v1").expect("write src.c");
+        fs::write(dir.join("inc.h"), b"v1").expect("write inc.h");
+
+        let (copy_cmd, cc_cmd) = if cfg!(windows) {
+            (
+                "copy /y $in $out > nul",
+                "cmd /c \"echo x> $out & echo $out: inc.h gen.h> $out.d\"",
+            )
+        } else {
+            (
+                "cp $in $out",
+                "echo x > $out && echo \"$out: inc.h gen.h\" > $out.d",
+            )
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nrule cc\n  command = {cc_cmd}\n  depfile = $out.d\n  deps = gcc\nbuild gen.h: cp a.txt\nbuild obj.o: cc src.c || gen.h\ndefault obj.o\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("clean build");
+        assert_eq!((r1.failures, r1.edges_run), (0, 2));
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("null build");
+        assert_eq!((r2.failures, r2.edges_run), (0, 0));
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("inc.h"), b"v2 longer").expect("edit inc.h");
+        let r3 = run_build(&mut graph, &mut db, &opts).expect("header build");
+        assert_eq!((r3.failures, r3.edges_run), (0, 1));
 
         let _ = fs::remove_dir_all(&dir);
     }

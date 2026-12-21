@@ -4,7 +4,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use hashbrown::HashMap;
 use jonin_graph::{canonicalize_path, Graph, NodeId, PathStyle};
-use jonin_state::{BuildDb, CachedFileState, DbPathId};
+use jonin_state::{file_fingerprint, BuildDb, CachedFileState, DbPathId};
 use rayon::prelude::*;
 
 use crate::stat::{digest_path, stat_batch, stat_path};
@@ -36,11 +36,11 @@ pub struct SyncScope<'a> {
 pub struct ExtraStates {
     base_dir: PathBuf,
     use_digests: bool,
-    states: RwLock<HashMap<String, FileState>>,
+    states: RwLock<HashMap<String, (FileState, u64)>>,
 }
 
 impl ExtraStates {
-    pub fn get(&self, path: &str) -> Option<FileState> {
+    pub fn get(&self, path: &str) -> Option<(FileState, u64)> {
         self.states
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -48,21 +48,22 @@ impl ExtraStates {
             .copied()
     }
 
-    pub fn get_or_stat(&self, path: &str) -> io::Result<FileState> {
-        if let Some(st) = self.get(path) {
-            return Ok(st);
+    pub fn get_or_stat(&self, path: &str) -> io::Result<(FileState, u64)> {
+        if let Some(entry) = self.get(path) {
+            return Ok(entry);
         }
         let full = resolve_path(&self.base_dir, path);
         let mut st = stat_path(&full)?;
         if self.use_digests && st.exists {
             st.digest = digest_path(&full)?;
         }
+        let entry = (st, file_fingerprint(path, to_cached(st)));
         Ok(*self
             .states
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(path.to_owned())
-            .or_insert(st))
+            .or_insert(entry))
     }
 }
 
@@ -71,6 +72,9 @@ pub struct HashFs {
     base_dir: PathBuf,
     node_states: Vec<Option<FileState>>,
     db_path_states: Vec<Option<FileState>>,
+    node_fingerprints: Vec<u64>,
+    db_path_fingerprints: Vec<u64>,
+    db_path_nodes: Vec<u32>,
     extra_states: Arc<ExtraStates>,
     use_digests: bool,
 }
@@ -86,6 +90,9 @@ impl HashFs {
             base_dir,
             node_states: vec![None; node_count],
             db_path_states: Vec::new(),
+            node_fingerprints: Vec::new(),
+            db_path_fingerprints: Vec::new(),
+            db_path_nodes: Vec::new(),
             use_digests,
         }
     }
@@ -105,21 +112,91 @@ impl HashFs {
         }
         self.preserve_or_compute_digest(path, self.node_states[idx], &mut st);
         self.node_states[idx] = Some(st);
+        if let Some(fingerprint) = self.node_fingerprints.get_mut(idx) {
+            *fingerprint = file_fingerprint(path, to_cached(st));
+        }
         st
+    }
+
+    pub fn compute_fingerprints(&mut self, graph: &Graph, db: &BuildDb) {
+        self.node_fingerprints = self
+            .node_states
+            .par_iter()
+            .enumerate()
+            .map(|(i, state)| {
+                state.map_or(0, |st| {
+                    file_fingerprint(graph.node_path(NodeId(i as u32)), to_cached(st))
+                })
+            })
+            .collect();
+        self.db_path_fingerprints = self
+            .db_path_states
+            .par_iter()
+            .enumerate()
+            .map(|(i, state)| {
+                state.map_or(0, |st| {
+                    file_fingerprint(db.path_str(i as DbPathId), to_cached(st))
+                })
+            })
+            .collect();
+    }
+
+    pub fn node_fingerprint(&self, graph: &Graph, id: NodeId) -> u64 {
+        match self.node_fingerprints.get(id.0 as usize) {
+            Some(&fingerprint) if fingerprint != 0 => fingerprint,
+            _ => file_fingerprint(
+                graph.node_path(id),
+                to_cached(self.node_state(id).unwrap_or_default()),
+            ),
+        }
+    }
+
+    pub fn db_path_fingerprint(&self, graph: &Graph, db: &BuildDb, id: DbPathId) -> u64 {
+        match self.db_path_fingerprints.get(id as usize) {
+            Some(&fingerprint) if fingerprint != 0 => fingerprint,
+            _ => {
+                let path = db.path_str(id);
+                let st = self
+                    .db_path_state(id)
+                    .or_else(|| self.path_state(graph, path))
+                    .unwrap_or_default();
+                file_fingerprint(path, to_cached(st))
+            }
+        }
+    }
+
+    pub fn node_for_db_path(
+        &mut self,
+        graph: &Graph,
+        db: &BuildDb,
+        id: DbPathId,
+    ) -> Option<NodeId> {
+        const UNKNOWN: u32 = u32::MAX;
+        const NOT_A_NODE: u32 = u32::MAX - 1;
+        let idx = id as usize;
+        if idx >= self.db_path_nodes.len() {
+            self.db_path_nodes.resize(idx + 1, UNKNOWN);
+        }
+        if self.db_path_nodes[idx] == UNKNOWN {
+            self.db_path_nodes[idx] = graph
+                .find_node(db.path_str(id))
+                .map_or(NOT_A_NODE, |node| node.0);
+        }
+        (self.db_path_nodes[idx] != NOT_A_NODE).then(|| NodeId(self.db_path_nodes[idx]))
     }
 
     pub fn path_state(&self, graph: &Graph, path: &str) -> Option<FileState> {
         if let Some(id) = graph.find_node(path) {
             return self.node_state(id);
         }
-        self.extra_states.get(path)
+        self.extra_states.get(path).map(|(st, _)| st)
     }
 
     pub fn extra_states(&self) -> Arc<ExtraStates> {
         Arc::clone(&self.extra_states)
     }
 
-    pub fn stat_extra(&mut self, path: &str) -> io::Result<FileState> {
+    pub fn stat_extra(&mut self, path: &str) -> io::Result<(FileState, u64)> {
         self.extra_states.get_or_stat(path)
     }
 
@@ -627,7 +704,7 @@ impl HashFs {
             .states
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        for (path, &st) in extra.iter() {
+        for (path, &(st, _)) in extra.iter() {
             db.set_file_state(path, to_cached(st));
         }
     }
@@ -712,6 +789,9 @@ impl FsView for HashFs {
         let dig = digest_path(&full)?;
         if let Some(Some(st)) = self.node_states.get_mut(idx) {
             st.digest = dig;
+            if let Some(fingerprint) = self.node_fingerprints.get_mut(idx) {
+                *fingerprint = 0;
+            }
         }
         Ok(dig)
     }

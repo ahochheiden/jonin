@@ -10,7 +10,7 @@ use crate::ninja_deps::{ninja_mtime_to_unix_nanos, NinjaDepsLog};
 use crate::ninja_log::NinjaLog;
 
 pub const DB_MAGIC: [u8; 8] = *b"JONINDB\0";
-pub const DB_VERSION: u32 = 2;
+pub const DB_VERSION: u32 = 1;
 pub const DB_HEADER_BYTES: usize = 12;
 
 pub type DbPathId = u32;
@@ -315,9 +315,8 @@ impl BuildDb {
         mut record: BuildRecord,
         deps: &[String],
     ) {
-        let out_id = self.intern_path(output);
         record.discovered_deps = deps.iter().map(|d| self.intern_path(d)).collect();
-        self.records.insert(out_id, record);
+        self.insert_record(output, record);
     }
 
     pub fn remove_record(&mut self, output: &str) {
@@ -599,12 +598,19 @@ pub fn hash_command(command: &str) -> u64 {
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-/// Compute an `n2` style build hash over command, outputs, and all input states.
+pub fn file_fingerprint(path: &str, st: CachedFileState) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hash_file_state(&mut hasher, path, st);
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// Compute an `n2` style build hash over command, outputs, and the fingerprints of all inputs.
 pub fn compute_build_hash<'a>(
     command: &str,
     outputs: impl IntoIterator<Item = &'a str>,
-    inputs: impl IntoIterator<Item = (&'a str, CachedFileState)>,
-    discovered_deps: impl IntoIterator<Item = (&'a str, CachedFileState)>,
+    inputs: impl IntoIterator<Item = u64>,
+    discovered_deps: impl IntoIterator<Item = u64>,
 ) -> BuildHash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"cmd\0");
@@ -618,13 +624,13 @@ pub fn compute_build_hash<'a>(
     }
 
     hasher.update(b"in\0");
-    for (path, st) in inputs {
-        hash_file_state(&mut hasher, path, st);
+    for fingerprint in inputs {
+        hasher.update(&fingerprint.to_le_bytes());
     }
 
     hasher.update(b"dep\0");
-    for (path, st) in discovered_deps {
-        hash_file_state(&mut hasher, path, st);
+    for fingerprint in discovered_deps {
+        hasher.update(&fingerprint.to_le_bytes());
     }
 
     let digest = hasher.finalize();
@@ -833,8 +839,9 @@ mod tests {
             size: 10,
             digest: None,
         };
-        let h1 = compute_build_hash("cc -c a.c", ["a.o"], [("a.c", s1)], []);
-        let h_older = compute_build_hash("cc -c a.c", ["a.o"], [("a.c", s_older)], []);
+        let hash = |st| compute_build_hash("cc -c a.c", ["a.o"], [file_fingerprint("a.c", st)], []);
+        let h1 = hash(s1);
+        let h_older = hash(s_older);
         assert_ne!(h1, h_older);
 
         let d1 = CachedFileState {
@@ -849,9 +856,6 @@ mod tests {
             size: 10,
             digest: Some([3u8; 32]),
         };
-        assert_eq!(
-            compute_build_hash("cc -c a.c", ["a.o"], [("a.c", d1)], []),
-            compute_build_hash("cc -c a.c", ["a.o"], [("a.c", d2)], [])
-        );
+        assert_eq!(hash(d1), hash(d2));
     }
 }

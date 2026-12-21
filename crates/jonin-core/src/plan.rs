@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jonin_fs::{to_cached, FileState, HashFs};
+use jonin_fs::HashFs;
 use jonin_graph::{edge_flags, EdgeId, Graph, NodeId};
 use jonin_state::{compute_build_hash, ninja_command_hash, BuildDb, BuildHash, DbPathId};
 use rayon::prelude::*;
@@ -370,18 +370,10 @@ fn edge_self_dirty_reason(
                     .iter()
                     .chain(&alias_inputs)
                     .chain(digested_outputs(fs, outputs))
-                    .map(|&n| {
-                        let st = fs.node_state(n).unwrap_or_default();
-                        (graph.node_path(n), to_cached(st))
-                    }),
-                db.record_dep_ids(rec).iter().map(|&dep_id| {
-                    let dep = db.path_str(dep_id);
-                    let st: FileState = fs
-                        .db_path_state(dep_id)
-                        .or_else(|| fs.path_state(graph, dep))
-                        .unwrap_or_default();
-                    (dep, to_cached(st))
-                }),
+                    .map(|&n| fs.node_fingerprint(graph, n)),
+                db.record_dep_ids(rec)
+                    .iter()
+                    .map(|&dep_id| fs.db_path_fingerprint(graph, db, dep_id)),
             );
             if live_hash != rec.hash {
                 return Ok(Some(if explain {
@@ -575,7 +567,7 @@ mod tests {
 
     use jonin_fs::{to_cached, WatchmanMode};
     use jonin_parse::parse_str;
-    use jonin_state::{compute_build_hash, BuildRecord};
+    use jonin_state::{compute_build_hash, file_fingerprint, BuildRecord};
 
     use super::*;
 
@@ -648,7 +640,7 @@ mod tests {
                 .expect("state"),
         );
         BuildRecord {
-            hash: compute_build_hash(command, ["a.o"], [("a.c", input)], []),
+            hash: compute_build_hash(command, ["a.o"], [file_fingerprint("a.c", input)], []),
             ..BuildRecord::default()
         }
     }
@@ -817,7 +809,12 @@ mod tests {
 
         let in_node = graph.find_node("a.c").expect("a.c");
         let in_state = to_cached(hfs.node_state(in_node).expect("state"));
-        let hash = compute_build_hash("cc -O2 -c a.c -o a.o", ["a.o"], [("a.c", in_state)], []);
+        let hash = compute_build_hash(
+            "cc -O2 -c a.c -o a.o",
+            ["a.o"],
+            [file_fingerprint("a.c", in_state)],
+            [],
+        );
         db.insert_record(
             "a.o",
             BuildRecord {
@@ -934,7 +931,7 @@ mod tests {
         let h1 = compute_build_hash(
             "gen --v1 in.txt build.ninja",
             ["build.ninja"],
-            [("in.txt", in_st)],
+            [file_fingerprint("in.txt", in_st)],
             [],
         );
         db.insert_record(

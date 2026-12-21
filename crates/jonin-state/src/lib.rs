@@ -4,8 +4,8 @@ pub mod ninja_deps;
 pub mod ninja_log;
 
 pub use db::{
-    compute_build_hash, hash_command, BuildDb, BuildHash, BuildRecord, CachedFileState, DbError,
-    DbPathId, DB_HEADER_BYTES, DB_MAGIC, DB_VERSION,
+    compute_build_hash, file_fingerprint, hash_command, BuildDb, BuildHash, BuildRecord,
+    CachedFileState, DbError, DbPathId, DB_HEADER_BYTES, DB_MAGIC, DB_VERSION,
 };
 pub use depfile::{
     parse_depfile, parse_msvc_show_includes, ParsedDepfile, DEFAULT_MSVC_DEPS_PREFIX,

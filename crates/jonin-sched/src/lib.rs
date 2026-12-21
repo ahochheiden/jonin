@@ -13,6 +13,7 @@ pub use memory::{
 };
 pub use scheduler::{Bucket, MemoryPressure, ReadyScheduler};
 pub use weights::{
-    compute_critical_path_weights, edge_weight_heuristic, HEAVY_CUTOFF_MS, MEDIUM_CUTOFF_MS,
-    SHORT_CUTOFF_MS, TIER_HEAVY, TIER_MASSIVE, TIER_MEDIUM, TIER_PHONY, TIER_SHORT,
+    compute_critical_path_weights, edge_weight_heuristic, EdgeWeighting, HEAVY_CUTOFF_MS,
+    MEDIUM_CUTOFF_MS, SHORT_CUTOFF_MS, TIER_HEAVY, TIER_MASSIVE, TIER_MEDIUM, TIER_PHONY,
+    TIER_SHORT,
 };

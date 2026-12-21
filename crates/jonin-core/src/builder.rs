@@ -10,7 +10,7 @@ use jonin_graph::{canonicalize_path, edge_flags, EdgeId, Graph, PoolId};
 use jonin_parse::parse_dyndep_file;
 use jonin_sched::{
     bucket_for_edge, compute_critical_path_weights, connect_from_auth,
-    create_local_client_from_pool, parse_makeflags, Bucket, JobSlot, JobserverAuth,
+    create_local_client_from_pool, parse_makeflags, Bucket, EdgeWeighting, JobSlot, JobserverAuth,
     JobserverClient, JobserverPool, MemoryMonitor, ReadyScheduler,
 };
 use jonin_state::{
@@ -42,6 +42,7 @@ pub struct RunOptions {
     pub keep_rsp: bool,
     pub jobserver_pool: bool,
     pub seed_edge_weights: Option<PathBuf>,
+    pub edge_weighting: EdgeWeighting,
     pub watchman: WatchmanMode,
     pub use_digests: bool,
     pub event_format: EventFormat,
@@ -64,6 +65,7 @@ impl Default for RunOptions {
             keep_rsp: false,
             jobserver_pool: false,
             seed_edge_weights: None,
+            edge_weighting: EdgeWeighting::Tiers,
             watchman: WatchmanMode::Auto,
             use_digests: false,
             event_format: EventFormat::None,
@@ -207,7 +209,7 @@ pub fn run_build_with_executor<E: Executor>(
     events.emit_plan(plan.dirty_edges.len(), plan.wanted_edges.len());
 
     let seed_log = load_seed_weights(graph, opts)?;
-    compute_critical_path_weights(graph, &plan.wanted_edges, |g, edge| {
+    compute_critical_path_weights(graph, &plan.wanted_edges, opts.edge_weighting, |g, edge| {
         edge_prev_elapsed_ms(g, db, seed_log.as_ref(), edge)
     });
 

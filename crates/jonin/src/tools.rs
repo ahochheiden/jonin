@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use jonin_core::{
     compute_critical_path_weights, edge_flags, query_watchman, stat_path, to_cached,
-    unix_nanos_to_ninja_mtime, BuildDb, EdgeId, Graph, LogLoadStatus, NinjaDepsLog, NinjaLog,
-    NodeId, ScopeId, WatchmanMode,
+    unix_nanos_to_ninja_mtime, BuildDb, EdgeId, EdgeWeighting, Graph, LogLoadStatus, NinjaDepsLog,
+    NinjaLog, NodeId, ScopeId, WatchmanMode,
 };
 
 pub struct ToolContext<'a> {
@@ -900,7 +900,7 @@ fn tool_critpath(
 
     let topo = collect_edges_for_targets(graph, &targets)?;
     let mut durations: HashMap<EdgeId, i64> = HashMap::with_capacity(topo.len());
-    compute_critical_path_weights(graph, &topo, |g, edge| {
+    compute_critical_path_weights(graph, &topo, EdgeWeighting::Tiers, |g, edge| {
         let mut ms = -1i64;
         for &out_nid in g.edge_all_outputs(edge) {
             let p = g.node_path(out_nid);

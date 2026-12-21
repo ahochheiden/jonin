@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use jonin_core::{
     check_manifest_needs_rebuild, manifests_fresh, parse_file, read_snapshot, resolve_state_dir,
-    run_build, stat_path, to_cached, write_snapshot, BuildDb, EventFormat, Graph, LogLoadStatus,
-    NinjaDepsLog, NinjaLog, RunOptions, WatchmanMode, COMPAT_NINJA_VERSION,
+    run_build, stat_path, to_cached, write_snapshot, BuildDb, EdgeWeighting, EventFormat, Graph,
+    LogLoadStatus, NinjaDepsLog, NinjaLog, RunOptions, WatchmanMode, COMPAT_NINJA_VERSION,
 };
 use tools::{print_tool_list, run_tool, ToolContext};
 
@@ -69,6 +69,17 @@ fn main() -> ExitCode {
         "json" => EventFormat::Json,
         other => {
             eprintln!("jonin: error: invalid --events format '{other}' (expected none or json)");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let edge_weighting = match cli.critical_path.as_str() {
+        "tiers" => EdgeWeighting::Tiers,
+        "duration" => EdgeWeighting::Duration,
+        other => {
+            eprintln!(
+                "jonin: error: invalid --critical-path mode '{other}' (expected tiers or duration)"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -176,6 +187,7 @@ fn main() -> ExitCode {
                 keep_rsp,
                 jobserver_pool: cli.jobserver_pool,
                 seed_edge_weights: cli.seed_edge_weights.clone(),
+                edge_weighting,
                 watchman: watchman_mode,
                 use_digests: cli.digest,
                 event_format,
@@ -230,6 +242,7 @@ fn main() -> ExitCode {
         keep_rsp,
         jobserver_pool: cli.jobserver_pool,
         seed_edge_weights: cli.seed_edge_weights,
+        edge_weighting,
         watchman: watchman_mode,
         use_digests: cli.digest,
         event_format,

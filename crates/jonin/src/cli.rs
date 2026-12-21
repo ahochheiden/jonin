@@ -110,6 +110,14 @@ pub struct Cli {
     pub seed_edge_weights: Option<PathBuf>,
 
     #[arg(
+        long = "critical-path",
+        value_name = "MODE",
+        default_value = "tiers",
+        help = "Edge priority weighting: tiers (four duration tiers) or duration (real durations)"
+    )]
+    pub critical_path: String,
+
+    #[arg(
         long = "snapshot",
         value_name = "PATH",
         help = "Read or write compiled binary graph snapshot at PATH"

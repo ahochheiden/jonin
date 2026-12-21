@@ -27,8 +27,8 @@ pub use jonin_parse::{
 pub use jonin_sched::{
     bucket_for_edge, classify_pressure, compute_critical_path_weights, connect_from_auth,
     create_local_client_from_pool, edge_weight_heuristic, parse_makeflags, sample_system_memory,
-    Bucket, JobSlot, JobserverAuth, JobserverClient, JobserverError, JobserverPool, MemoryMonitor,
-    MemoryPressure, ReadyScheduler, SystemMemory,
+    Bucket, EdgeWeighting, JobSlot, JobserverAuth, JobserverClient, JobserverError, JobserverPool,
+    MemoryMonitor, MemoryPressure, ReadyScheduler, SystemMemory,
 };
 pub use jonin_state::{
     compute_build_hash, hash_command, ninja_command_hash, unix_nanos_to_ninja_mtime, BuildDb,

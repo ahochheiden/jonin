@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use hashbrown::HashMap;
 use jonin_graph::{canonicalize_path, Graph, NodeId, PathStyle};
@@ -40,6 +40,7 @@ pub struct ExtraStates {
     base_dir: PathBuf,
     use_digests: bool,
     states: RwLock<HashMap<String, (FileState, u64)>>,
+    unexported: Mutex<Vec<(String, FileState)>>,
 }
 
 impl ExtraStates {
@@ -61,12 +62,16 @@ impl ExtraStates {
             st.digest = digest_path(&full)?;
         }
         let entry = (st, file_fingerprint(path, to_cached(st)));
-        Ok(*self
-            .states
-            .write()
+        let mut states = self.states.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&existing) = states.get(path) {
+            return Ok(existing);
+        }
+        states.insert(path.to_owned(), entry);
+        self.unexported
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(path.to_owned())
-            .or_insert(entry))
+            .push((path.to_owned(), st));
+        Ok(entry)
     }
 }
 
@@ -78,6 +83,8 @@ pub struct HashFs {
     node_fingerprints: Vec<u64>,
     db_path_fingerprints: Vec<u64>,
     db_path_nodes: Vec<u32>,
+    node_db_paths: Vec<DbPathId>,
+    invalidations_exported: bool,
     extra_states: Arc<ExtraStates>,
     use_digests: bool,
 }
@@ -89,6 +96,7 @@ impl HashFs {
                 base_dir: base_dir.clone(),
                 use_digests,
                 states: RwLock::new(HashMap::new()),
+                unexported: Mutex::new(Vec::new()),
             }),
             base_dir,
             node_states: vec![None; node_count],
@@ -96,6 +104,8 @@ impl HashFs {
             node_fingerprints: Vec::new(),
             db_path_fingerprints: Vec::new(),
             db_path_nodes: Vec::new(),
+            node_db_paths: Vec::new(),
+            invalidations_exported: false,
             use_digests,
         }
     }
@@ -701,7 +711,7 @@ impl HashFs {
         report
     }
 
-    pub fn export_to_db(&self, graph: &Graph, db: &mut BuildDb, report: &SyncReport) {
+    pub fn export_to_db(&mut self, graph: &Graph, db: &mut BuildDb, report: &SyncReport) {
         if report.watchman_clocks.is_empty() {
             if let Some(root) = &report.watchman_root {
                 db.watchman_root = Some(root.clone());
@@ -712,13 +722,20 @@ impl HashFs {
         } else {
             db.set_watchman_clocks(&report.watchman_clocks);
         }
-        for &id in &report.invalidated_db_paths {
-            db.remove_file_state_by_id(id);
+        if !self.invalidations_exported {
+            self.invalidations_exported = true;
+            for &id in &report.invalidated_db_paths {
+                db.remove_file_state_by_id(id);
+            }
         }
+        self.node_db_paths
+            .resize(self.node_states.len(), UNKNOWN_NODE);
         for (i, state) in self.node_states.iter().enumerate() {
             if let Some(st) = *state {
-                let path = graph.node_path(NodeId(i as u32));
-                db.set_file_state(path, to_cached(st));
+                if self.node_db_paths[i] == UNKNOWN_NODE {
+                    self.node_db_paths[i] = db.intern_path(graph.node_path(NodeId(i as u32)));
+                }
+                db.set_file_state_by_id(self.node_db_paths[i], to_cached(st));
             }
         }
         for (i, state) in self.db_path_states.iter().enumerate() {
@@ -726,13 +743,15 @@ impl HashFs {
                 db.set_file_state_by_id(i as DbPathId, to_cached(st));
             }
         }
-        let extra = self
-            .extra_states
-            .states
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (path, &(st, _)) in extra.iter() {
-            db.set_file_state(path, to_cached(st));
+        let unexported = std::mem::take(
+            &mut *self
+                .extra_states
+                .unexported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (path, st) in unexported {
+            db.set_file_state(&path, to_cached(st));
         }
     }
 
@@ -1020,6 +1039,43 @@ mod tests {
     use jonin_graph::{BindingRange, EdgeSpec, GraphBuilder, PathStyle, PoolId, RuleId, ScopeId};
 
     use super::*;
+
+    #[test]
+    fn hashfs_repeated_export_keeps_earlier_state_and_adds_new() {
+        let dir = std::env::temp_dir().join(format!("jonin-hashfs-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        for name in ["a.c", "x.h", "y.h"] {
+            fs::write(dir.join(name), name).expect("write");
+        }
+
+        let mut b = GraphBuilder::new(PathStyle::NATIVE);
+        let a = b.intern_node("a.c");
+        let graph = b.finish();
+        let mut db = BuildDb::new();
+        let mut hfs = HashFs::new(dir.clone(), graph.node_count(), false);
+        let report = hfs.apply_sync_roots_scoped(&graph, &db, &[], None);
+
+        hfs.stat_extra("x.h").expect("stat x.h");
+        hfs.export_to_db(&graph, &mut db, &report);
+        let first = db.get_file_state("a.c").expect("a.c state");
+        assert!(db.get_file_state("x.h").is_some_and(|st| st.exists));
+
+        let changed = FileState {
+            exists: true,
+            mtime_nanos: first.mtime_nanos + 1,
+            size: 99,
+            digest: None,
+        };
+        hfs.update_node_state(a, "a.c", changed);
+        hfs.stat_extra("y.h").expect("stat y.h");
+        hfs.export_to_db(&graph, &mut db, &report);
+        assert_eq!(db.get_file_state("a.c"), Some(to_cached(changed)));
+        assert!(db.get_file_state("x.h").is_some_and(|st| st.exists));
+        assert!(db.get_file_state("y.h").is_some_and(|st| st.exists));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn hashfs_sync_digests_every_existing_node() {

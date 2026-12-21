@@ -10,7 +10,7 @@ use crate::ninja_deps::NinjaDepsLog;
 use crate::ninja_log::NinjaLog;
 
 pub const DB_MAGIC: [u8; 8] = *b"JONINDB\0";
-pub const DB_VERSION: u32 = 1;
+pub const DB_VERSION: u32 = 2;
 pub const DB_HEADER_BYTES: usize = 12;
 
 pub type DbPathId = u32;
@@ -186,6 +186,7 @@ fn hash_bytes(mut bytes: &[u8]) -> u64 {
 pub struct BuildDb {
     pub watchman_root: Option<String>,
     pub watchman_clock: Option<String>,
+    pub extra_watchman_clocks: Vec<(String, String)>,
     paths: DbPathArena,
     file_states: Vec<Option<CachedFileState>>,
     file_state_count: usize,
@@ -300,6 +301,33 @@ impl BuildDb {
             .flat_map(|rec| rec.discovered_deps.iter().map(|&id| self.paths.path(id)))
     }
 
+    pub fn watchman_clock_for(&self, root: &str) -> Option<&str> {
+        if self.watchman_root.as_deref() == Some(root) {
+            return self.watchman_clock.as_deref();
+        }
+        self.extra_watchman_clocks
+            .iter()
+            .find(|(r, _)| r == root)
+            .map(|(_, c)| c.as_str())
+    }
+
+    pub fn all_watchman_clocks(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(1 + self.extra_watchman_clocks.len());
+        if let (Some(r), Some(c)) = (&self.watchman_root, &self.watchman_clock) {
+            out.push((r.clone(), c.clone()));
+        }
+        out.extend(self.extra_watchman_clocks.iter().cloned());
+        out
+    }
+
+    pub fn set_watchman_clocks(&mut self, clocks: &[(String, String)]) {
+        if let Some((root, clock)) = clocks.first() {
+            self.watchman_root = Some(root.clone());
+            self.watchman_clock = Some(clock.clone());
+            self.extra_watchman_clocks = clocks[1..].to_vec();
+        }
+    }
+
     pub fn load_file(path: &Path) -> io::Result<Option<Result<Self, DbError>>> {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(Self::decode(&bytes))),
@@ -361,6 +389,11 @@ impl BuildDb {
 
         write_opt_str(&mut buf, self.watchman_root.as_deref());
         write_opt_str(&mut buf, self.watchman_clock.as_deref());
+        write_u32(&mut buf, self.extra_watchman_clocks.len() as u32);
+        for (root, clock) in &self.extra_watchman_clocks {
+            write_str(&mut buf, root);
+            write_str(&mut buf, clock);
+        }
 
         write_u32(&mut buf, self.paths.text.len() as u32);
         buf.extend_from_slice(self.paths.text.as_bytes());
@@ -419,6 +452,13 @@ impl BuildDb {
 
         let watchman_root = r.opt_string()?;
         let watchman_clock = r.opt_string()?;
+        let extra_clock_count = r.u32()? as usize;
+        let mut extra_watchman_clocks = Vec::with_capacity(extra_clock_count);
+        for _ in 0..extra_clock_count {
+            let root = r.string()?;
+            let clock = r.string()?;
+            extra_watchman_clocks.push((root, clock));
+        }
 
         let path_bytes_len = r.u32()? as usize;
         let path_bytes = r.take(path_bytes_len)?.to_vec();
@@ -499,6 +539,7 @@ impl BuildDb {
         Ok(Self {
             watchman_root,
             watchman_clock,
+            extra_watchman_clocks,
             paths,
             file_states,
             file_state_count,

@@ -55,8 +55,8 @@ struct Args {
 
     #[arg(
         long,
-        default_value = "parse,null,incremental,sched",
-        help = "Comma separated groups to run (parse,null,incremental,sched)"
+        default_value = "parse,null,incremental,sched,memory",
+        help = "Comma separated groups to run (parse,null,incremental,sched,memory)"
     )]
     only: String,
 
@@ -235,26 +235,190 @@ fn generate_synthetic_manifest(
     root.flush()
 }
 
+struct TimedRun {
+    elapsed: Duration,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    peak_rss_bytes: u64,
+}
+
 fn run_timed(bin: &Path, dir: &Path, args: &[&str]) -> io::Result<(Duration, Vec<u8>, Vec<u8>)> {
+    let run = run_timed_with_rss(bin, dir, args)?;
+    Ok((run.elapsed, run.stdout, run.stderr))
+}
+
+fn run_timed_with_rss(bin: &Path, dir: &Path, args: &[&str]) -> io::Result<TimedRun> {
+    use std::io::Read as _;
+
     let start = Instant::now();
-    let out = Command::new(bin)
+    let mut child = Command::new(bin)
         .current_dir(dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
+        .spawn()?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let (stdout, stderr) = thread::scope(|s| {
+        let err_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = err_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut out_buf = Vec::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = r.read_to_end(&mut out_buf);
+        }
+        let err_buf = err_handle.join().unwrap_or_default();
+        (out_buf, err_buf)
+    });
+
+    let status = child.wait()?;
     let elapsed = start.elapsed();
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let peak_rss_bytes = query_child_peak_rss(&child);
+    if !status.success() {
+        let err_text = String::from_utf8_lossy(&stderr);
         return Err(io::Error::other(format!(
-            "{} {:?} failed ({}): {stderr}",
+            "{} {:?} failed ({status}): {err_text}",
             bin.display(),
             args,
-            out.status
         )));
     }
-    Ok((elapsed, out.stdout, out.stderr))
+    Ok(TimedRun {
+        elapsed,
+        stdout,
+        stderr,
+        peak_rss_bytes,
+    })
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn K32GetProcessMemoryInfo(
+        process: *mut std::ffi::c_void,
+        ppsmem_counters: *mut ProcessMemoryCounters,
+        cb: u32,
+    ) -> i32;
+    fn OpenProcess(
+        desired_access: u32,
+        inherit_handle: i32,
+        process_id: u32,
+    ) -> *mut std::ffi::c_void;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+fn query_handle_rss(handle: *mut std::ffi::c_void) -> Option<(u64, u64)> {
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            handle,
+            &raw mut counters,
+            std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        )
+    };
+    (ok != 0).then_some((
+        counters.working_set_size as u64,
+        counters.peak_working_set_size as u64,
+    ))
+}
+
+#[cfg(windows)]
+fn query_child_peak_rss(child: &std::process::Child) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    query_handle_rss(child.as_raw_handle()).map_or(0, |(_, peak)| peak)
+}
+
+#[cfg(not(windows))]
+fn query_child_peak_rss(_child: &std::process::Child) -> u64 {
+    0
+}
+
+#[cfg(windows)]
+fn query_pid_rss(pid: u32) -> Option<(u64, u64)> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let res = query_handle_rss(handle);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn query_pid_rss(pid: u32) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut rss = 0u64;
+    let mut hwm = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
+        }
+    }
+    (rss > 0).then_some((rss, hwm.max(rss)))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn query_pid_rss(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+fn query_watchman_pid() -> Option<u32> {
+    let out = Command::new("watchman")
+        .arg("get-pid")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    let after = text.split("\"pid\"").nth(1)?;
+    let digits: String = after
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+fn median_u64(samples: &mut [u64]) -> u64 {
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
 }
 
 fn median(samples: &mut [Duration]) -> Duration {
@@ -869,6 +1033,172 @@ fn run_sched_group(
     Ok(())
 }
 
+fn run_memory_group(args: &Args, ninja: &Path, jonin: &Path) -> io::Result<()> {
+    let pid = std::process::id();
+    let passes = args.passes.clamp(1, 5);
+
+    // 1. Parse peak RSS on synthetic 30k-edge manifest.
+    let parse_dir = std::env::temp_dir().join(format!("jonin-bench-mem-parse-{pid}"));
+    generate_synthetic_manifest(&parse_dir, args.edges, false)?;
+    let parse_snap = parse_dir.join(".jonin_graph_mem");
+    let parse_snap_str = parse_snap.to_str().expect("UTF-8 path");
+    let _ = run_timed_with_rss(
+        jonin,
+        &parse_dir,
+        &["--snapshot", parse_snap_str, "-t", "rules"],
+    )?;
+
+    let mut ninja_parse_rss = Vec::with_capacity(passes);
+    let mut jonin_parse_rss = Vec::with_capacity(passes);
+    let mut jonin_snap_rss = Vec::with_capacity(passes);
+    for _ in 0..passes {
+        ninja_parse_rss
+            .push(run_timed_with_rss(ninja, &parse_dir, &["-t", "rules"])?.peak_rss_bytes);
+        jonin_parse_rss
+            .push(run_timed_with_rss(jonin, &parse_dir, &["-t", "rules"])?.peak_rss_bytes);
+        jonin_snap_rss.push(
+            run_timed_with_rss(
+                jonin,
+                &parse_dir,
+                &["--snapshot", parse_snap_str, "-t", "rules"],
+            )?
+            .peak_rss_bytes,
+        );
+    }
+
+    // 2. Null build peak RSS + Watchman daemon RSS (baseline, average, peak, delta).
+    let null_dir = std::env::temp_dir().join(format!("jonin-bench-mem-null-{pid}"));
+    generate_synthetic_manifest(&null_dir, args.null_edges, true)?;
+    let null_snap = null_dir.join(".jonin_graph_mem_null");
+    let null_snap_str = null_snap.to_str().expect("UTF-8 path");
+    let _ = run_timed_with_rss(
+        jonin,
+        &null_dir,
+        &["-n", "--watchman=off", "--snapshot", null_snap_str],
+    )?;
+
+    let mut ninja_null_rss = Vec::with_capacity(passes);
+    let mut jonin_null_rayon_rss = Vec::with_capacity(passes);
+    for _ in 0..passes {
+        ninja_null_rss.push(run_timed_with_rss(ninja, &null_dir, &["-n"])?.peak_rss_bytes);
+        jonin_null_rayon_rss.push(
+            run_timed_with_rss(
+                jonin,
+                &null_dir,
+                &["-n", "--watchman=off", "--snapshot", null_snap_str],
+            )?
+            .peak_rss_bytes,
+        );
+    }
+
+    let wm_pid = query_watchman_pid();
+    let wm_baseline = wm_pid.and_then(query_pid_rss).map(|(cur, _)| cur);
+    let mut jonin_null_wm_rss = Vec::new();
+    let mut wm_samples: Vec<u64> = Vec::new();
+    let mut wm_peak_during = 0u64;
+
+    let wm_prime = run_timed_with_rss(
+        jonin,
+        &null_dir,
+        &["-n", "--watchman=force", "--snapshot", null_snap_str],
+    );
+    if wm_prime.is_ok() {
+        let active_wm_pid = wm_pid.or_else(query_watchman_pid);
+        for _ in 0..passes {
+            let run = run_timed_with_rss(
+                jonin,
+                &null_dir,
+                &["-n", "--watchman=force", "--snapshot", null_snap_str],
+            )?;
+            jonin_null_wm_rss.push(run.peak_rss_bytes);
+            if let Some((cur, _)) = active_wm_pid.and_then(query_pid_rss) {
+                wm_samples.push(cur);
+                if cur > wm_peak_during {
+                    wm_peak_during = cur;
+                }
+            }
+        }
+        let _ = Command::new("watchman")
+            .arg("watch-del")
+            .arg(&null_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let n_parse = median_u64(&mut ninja_parse_rss);
+    let j_parse = median_u64(&mut jonin_parse_rss);
+    let j_snap = median_u64(&mut jonin_snap_rss);
+    let n_null = median_u64(&mut ninja_null_rss);
+    let j_null_rayon = median_u64(&mut jonin_null_rayon_rss);
+
+    println!("memory benchmark (peak RSS, {passes} passes, median; ratio = jonin/ninja):");
+    println!(
+        "  {:<42} {:>8.2} MiB  (1.00x)",
+        format!("ninja -t rules ({} edges)", args.edges),
+        mib(n_parse)
+    );
+    println!(
+        "  {:<42} {:>8.2} MiB  ({:.2}x)",
+        "jonin -t rules (cold parse)",
+        mib(j_parse),
+        j_parse as f64 / n_parse.max(1) as f64
+    );
+    println!(
+        "  {:<42} {:>8.2} MiB  ({:.2}x)",
+        "jonin -t rules (snapshot)",
+        mib(j_snap),
+        j_snap as f64 / n_parse.max(1) as f64
+    );
+    println!(
+        "  {:<42} {:>8.2} MiB  (1.00x)",
+        format!("ninja -n ({} edges)", args.null_edges),
+        mib(n_null)
+    );
+    println!(
+        "  {:<42} {:>8.2} MiB  ({:.2}x)",
+        "jonin -n (snapshot + rayon)",
+        mib(j_null_rayon),
+        j_null_rayon as f64 / n_null.max(1) as f64
+    );
+    if !jonin_null_wm_rss.is_empty() {
+        let j_null_wm = median_u64(&mut jonin_null_wm_rss);
+        println!(
+            "  {:<42} {:>8.2} MiB  ({:.2}x)",
+            "jonin -n (snapshot + watchman)",
+            mib(j_null_wm),
+            j_null_wm as f64 / n_null.max(1) as f64
+        );
+        if !wm_samples.is_empty() {
+            let avg = wm_samples.iter().sum::<u64>() / wm_samples.len() as u64;
+            let base = wm_baseline.unwrap_or(avg);
+            let delta_avg = avg.saturating_sub(base);
+            let delta_peak = wm_peak_during.saturating_sub(base);
+            println!(
+                "  {:<42} avg {:>6.2} MiB, peak {:>6.2} MiB (baseline {:>5.2} MiB, +{:>.2} avg / +{:>.2} peak MiB)",
+                "watchman daemon RSS (watching 5k tree)",
+                mib(avg),
+                mib(wm_peak_during),
+                mib(base),
+                mib(delta_avg),
+                mib(delta_peak),
+            );
+            let combined_peak = j_null_wm + delta_peak;
+            println!(
+                "  {:<42} {:>8.2} MiB  ({:.2}x vs ninja -n)",
+                "jonin + watchman tree delta (peak)",
+                mib(combined_peak),
+                combined_peak as f64 / n_null.max(1) as f64
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&parse_dir);
+    let _ = fs::remove_dir_all(&null_dir);
+    Ok(())
+}
+
 fn handle_helper_mode(args: &Args) -> Option<io::Result<()>> {
     let out = args.exec_out.as_ref()?;
     Some((|| -> io::Result<()> {
@@ -932,6 +1262,12 @@ fn main() {
             }
             "sched" => {
                 if let Err(err) = run_sched_group(&args, &ninja, ninja_og.as_deref(), &jonin) {
+                    eprintln!("bench-compare: {err}");
+                    std::process::exit(1);
+                }
+            }
+            "memory" => {
+                if let Err(err) = run_memory_group(&args, &ninja, &jonin) {
                     eprintln!("bench-compare: {err}");
                     std::process::exit(1);
                 }

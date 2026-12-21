@@ -44,7 +44,8 @@ pub struct ActionSpec {
 pub struct ActionResult {
     pub edge: EdgeId,
     pub exit_code: i32,
-    pub output: Vec<u8>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
     pub discovered_deps: Vec<String>,
     pub output_states: Vec<(NodeId, FileState)>,
     pub duration: Duration,

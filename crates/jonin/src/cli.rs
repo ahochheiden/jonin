@@ -130,6 +130,14 @@ pub struct Cli {
     )]
     pub digest: bool,
 
+    #[arg(
+        long = "events",
+        value_name = "FORMAT",
+        default_value = "none",
+        help = "Structured build event stream on stdout: none or json"
+    )]
+    pub events: String,
+
     #[arg(value_name = "TARGETS")]
     pub targets: Vec<String>,
 }
@@ -258,5 +266,10 @@ mod tests {
         assert!(help.contains("-t <TOOL>"));
         assert!(help.contains("-d list"));
         assert!(help.contains("-w list"));
+        assert!(help.contains("--events <FORMAT>"));
+
+        let parsed = parse_args(["jonin", "--events=json", "app"]).expect("parse --events");
+        assert_eq!(parsed.cli.events, "json");
+        assert_eq!(parsed.cli.targets, vec!["app"]);
     }
 }

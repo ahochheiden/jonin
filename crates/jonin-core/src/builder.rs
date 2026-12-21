@@ -18,6 +18,7 @@ use jonin_state::{
     LogLoadStatus, NinjaDepsLog, NinjaLog, NinjaLogEntry,
 };
 
+use crate::events::{EventEmitter, EventFormat, FinishEvent, StartEvent};
 use crate::interrupt::interrupted;
 use crate::plan::{
     collect_sync_scope, collect_wanted_subgraph, compute_plan_for_edges, digested_outputs,
@@ -43,6 +44,7 @@ pub struct RunOptions {
     pub seed_edge_weights: Option<PathBuf>,
     pub watchman: WatchmanMode,
     pub use_digests: bool,
+    pub event_format: EventFormat,
 }
 
 impl Default for RunOptions {
@@ -64,6 +66,7 @@ impl Default for RunOptions {
             seed_edge_weights: None,
             watchman: WatchmanMode::Auto,
             use_digests: false,
+            event_format: EventFormat::None,
         }
     }
 }
@@ -177,9 +180,16 @@ pub fn run_build_with_executor<E: Executor>(
         hfs.export_to_db(graph, db, &sync_report);
     }
 
+    let mut events = EventEmitter::new(opts.event_format);
+
     if plan.dirty_edges.is_empty() {
-        if !opts.quiet && opts.print_no_work {
-            println!("ninja: no work to do.");
+        if opts.print_no_work {
+            if events.is_enabled() {
+                events.emit_plan(0, plan.wanted_edges.len());
+                events.emit_done(0, 0, 0);
+            } else if !opts.quiet {
+                println!("ninja: no work to do.");
+            }
         }
         return Ok(BuildSummary {
             plan,
@@ -194,29 +204,35 @@ pub fn run_build_with_executor<E: Executor>(
         });
     }
 
+    events.emit_plan(plan.dirty_edges.len(), plan.wanted_edges.len());
+
     let seed_log = load_seed_weights(graph, opts)?;
     compute_critical_path_weights(graph, &plan.wanted_edges, |g, edge| {
         edge_prev_elapsed_ms(g, db, seed_log.as_ref(), edge)
     });
 
     if opts.dry_run {
-        let mut printer = StatusPrinter::new(opts.quiet, true);
-        let mut cmd = String::new();
-        let total = plan.dirty_edges.len();
-        for (i, &edge) in plan.dirty_edges.iter().enumerate() {
-            format_status_line(graph, edge, opts.verbose, &mut cmd);
-            printer.print_status(
-                ProgressSnapshot {
-                    started: i + 1,
-                    finished: i + 1,
-                    running: 0,
-                    total,
-                    elapsed: Duration::ZERO,
-                },
-                &cmd,
-            );
+        if events.is_enabled() {
+            events.emit_done(0, 0, 0);
+        } else {
+            let mut printer = StatusPrinter::new(opts.quiet, true);
+            let mut cmd = String::new();
+            let total = plan.dirty_edges.len();
+            for (i, &edge) in plan.dirty_edges.iter().enumerate() {
+                format_status_line(graph, edge, opts.verbose, &mut cmd);
+                printer.print_status(
+                    ProgressSnapshot {
+                        started: i + 1,
+                        finished: i + 1,
+                        running: 0,
+                        total,
+                        elapsed: Duration::ZERO,
+                    },
+                    &cmd,
+                );
+            }
+            printer.finish();
         }
-        printer.finish();
         return Ok(BuildSummary {
             plan,
             sync_report,
@@ -278,7 +294,7 @@ pub fn run_build_with_executor<E: Executor>(
     let mut edges_run = 0usize;
     let mut failures = 0usize;
     let mut exit_code = 0i32;
-    let mut printer = StatusPrinter::new(opts.quiet, opts.verbose);
+    let mut printer = StatusPrinter::new(opts.quiet || events.is_enabled(), opts.verbose);
     let mut status_label = String::new();
 
     let mut ninja_log_updates: Vec<NinjaLogEntry> = Vec::new();
@@ -307,6 +323,7 @@ pub fn run_build_with_executor<E: Executor>(
             };
 
             let spec = build_action_spec(graph, edge, opts, &child_env);
+            let cmd_for_fail = spec.command.clone();
             in_flight_cmds.insert(edge, spec.command.clone());
             in_flight_slots.insert(edge, slot);
 
@@ -321,13 +338,59 @@ pub fn run_build_with_executor<E: Executor>(
                 sched.mark_failed(graph, edge);
                 failures += 1;
                 exit_code = 1;
-                printer.flush_before_output();
-                eprintln!("jonin: error: submit failed: {err}");
+                if events.is_enabled() {
+                    format_status_line(graph, edge, opts.verbose, &mut status_label);
+                    let outs: Vec<&str> = graph
+                        .edge_all_outputs(edge)
+                        .iter()
+                        .map(|&n| graph.node_path(n))
+                        .collect();
+                    let err_msg = format!("jonin: error: submit failed: {err}\n");
+                    events.emit_finish(&FinishEvent {
+                        edge,
+                        desc: &status_label,
+                        outputs: &outs,
+                        command: Some(&cmd_for_fail),
+                        exit_code: 1,
+                        elapsed_ms: build_start.elapsed().as_millis() as u64,
+                        duration_ms: 0,
+                        peak_rss_bytes: 0,
+                        started: edges_started,
+                        finished: edges_run,
+                        running: sched.active_count(),
+                        total,
+                        restat_pruned: 0,
+                        stdout: "",
+                        stderr: &err_msg,
+                    });
+                } else {
+                    printer.flush_before_output();
+                    eprintln!("jonin: error: submit failed: {err}");
+                }
             } else {
                 edges_started += 1;
-                if printer.is_multiline() {
+                if printer.is_multiline() || events.is_enabled() {
                     format_status_line(graph, edge, opts.verbose, &mut status_label);
+                }
+                if printer.is_multiline() {
                     in_flight_meta.insert(edge, (Instant::now(), status_label.clone()));
+                }
+                if events.is_enabled() {
+                    let outs: Vec<&str> = graph
+                        .edge_all_outputs(edge)
+                        .iter()
+                        .map(|&n| graph.node_path(n))
+                        .collect();
+                    events.emit_start(&StartEvent {
+                        edge,
+                        desc: &status_label,
+                        outputs: &outs,
+                        elapsed_ms: build_start.elapsed().as_millis() as u64,
+                        started: edges_started,
+                        finished: edges_run,
+                        running: sched.active_count(),
+                        total,
+                    });
                 }
             }
         }
@@ -387,23 +450,35 @@ pub fn run_build_with_executor<E: Executor>(
             edges_run += 1;
 
             format_status_line(graph, edge, opts.verbose, &mut status_label);
-            printer.print_status(
-                ProgressSnapshot {
-                    started: edges_started,
-                    finished: edges_run,
-                    running: sched.active_count().saturating_sub(1),
-                    total,
-                    elapsed: build_start.elapsed(),
-                },
-                &status_label,
-            );
+            let elapsed_now = build_start.elapsed();
+            if !events.is_enabled() {
+                printer.print_status(
+                    ProgressSnapshot {
+                        started: edges_started,
+                        finished: edges_run,
+                        running: sched.active_count().saturating_sub(1),
+                        total,
+                        elapsed: elapsed_now,
+                    },
+                    &status_label,
+                );
 
-            if !res.output.is_empty() {
-                printer.flush_before_output();
-                let text = String::from_utf8_lossy(&res.output);
-                print!("{text}");
-                if !text.ends_with('\n') {
-                    println!();
+                if !res.stdout.is_empty() || !res.stderr.is_empty() {
+                    printer.flush_before_output();
+                }
+                if !res.stdout.is_empty() {
+                    let text = String::from_utf8_lossy(&res.stdout);
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
+                    }
+                }
+                if !res.stderr.is_empty() {
+                    let text = String::from_utf8_lossy(&res.stderr);
+                    eprint!("{text}");
+                    if !text.ends_with('\n') {
+                        eprintln!();
+                    }
                 }
             }
 
@@ -415,14 +490,36 @@ pub fn run_build_with_executor<E: Executor>(
                     db.remove_record(graph.node_path(primary));
                     db_dirty = true;
                 }
-                printer.flush_before_output();
                 let outs: Vec<&str> = graph
                     .edge_all_outputs(edge)
                     .iter()
                     .map(|&n| graph.node_path(n))
                     .collect();
-                eprintln!("FAILED: [code={}] {}", res.exit_code, outs.join(" "));
-                eprintln!("{cmd}");
+                if events.is_enabled() {
+                    let out_str = String::from_utf8_lossy(&res.stdout);
+                    let err_str = String::from_utf8_lossy(&res.stderr);
+                    events.emit_finish(&FinishEvent {
+                        edge,
+                        desc: &status_label,
+                        outputs: &outs,
+                        command: Some(&cmd),
+                        exit_code: res.exit_code,
+                        elapsed_ms: elapsed_now.as_millis() as u64,
+                        duration_ms: res.duration.as_millis() as u64,
+                        peak_rss_bytes: res.peak_rss_bytes,
+                        started: edges_started,
+                        finished: edges_run,
+                        running: sched.active_count(),
+                        total,
+                        restat_pruned: 0,
+                        stdout: &out_str,
+                        stderr: &err_str,
+                    });
+                } else {
+                    printer.flush_before_output();
+                    eprintln!("FAILED: [code={}] {}", res.exit_code, outs.join(" "));
+                    eprintln!("{cmd}");
+                }
                 continue;
             }
 
@@ -549,13 +646,42 @@ pub fn run_build_with_executor<E: Executor>(
                 }
             }
 
-            if outputs_unchanged {
+            let restat_pruned = if outputs_unchanged {
                 let pruned = sched.mark_finished_unchanged(graph, edge, |dep| {
                     is_edge_self_clean(graph, &hfs, db, dep)
                 });
                 total = total.saturating_sub(pruned);
+                pruned
             } else {
                 sched.mark_finished(graph, edge);
+                0
+            };
+
+            if events.is_enabled() {
+                let outs: Vec<&str> = graph
+                    .edge_all_outputs(edge)
+                    .iter()
+                    .map(|&n| graph.node_path(n))
+                    .collect();
+                let out_str = String::from_utf8_lossy(&res.stdout);
+                let err_str = String::from_utf8_lossy(&res.stderr);
+                events.emit_finish(&FinishEvent {
+                    edge,
+                    desc: &status_label,
+                    outputs: &outs,
+                    command: opts.verbose.then_some(cmd.as_str()),
+                    exit_code: 0,
+                    elapsed_ms: elapsed_now.as_millis() as u64,
+                    duration_ms: res.duration.as_millis() as u64,
+                    peak_rss_bytes: res.peak_rss_bytes,
+                    started: edges_started,
+                    finished: edges_run,
+                    running: sched.active_count(),
+                    total,
+                    restat_pruned,
+                    stdout: &out_str,
+                    stderr: &err_str,
+                });
             }
         }
     }
@@ -575,6 +701,11 @@ pub fn run_build_with_executor<E: Executor>(
         );
     }
     printer.finish();
+    events.emit_done(
+        edges_run,
+        failures,
+        build_start.elapsed().as_millis() as u64,
+    );
     drop(jobserver_client);
     drop(pool);
 
@@ -601,7 +732,7 @@ pub fn run_build_with_executor<E: Executor>(
         eprintln!("jonin: error: stuck [this is a bug]");
         exit_code = 1;
     }
-    if exit_code != 0 && !stuck {
+    if exit_code != 0 && !stuck && !events.is_enabled() {
         let why = if was_interrupted {
             "interrupted by user"
         } else if failures < max_failures {
@@ -862,7 +993,8 @@ fn build_action_spec(
 
     let ei = edge.0 as usize;
     let pool = graph.edge_pool[ei];
-    let is_console = pool == PoolId::CONSOLE || (graph.edge_flags[ei] & edge_flags::CONSOLE != 0);
+    let is_console = opts.event_format == EventFormat::None
+        && (pool == PoolId::CONSOLE || (graph.edge_flags[ei] & edge_flags::CONSOLE != 0));
     let restat = graph.edge_flags[ei] & edge_flags::RESTAT != 0;
 
     ActionSpec {

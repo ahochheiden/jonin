@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use jonin_core::{
     check_manifest_needs_rebuild, manifests_fresh, parse_file, read_snapshot, resolve_state_dir,
-    run_build, stat_path, to_cached, write_snapshot, BuildDb, Graph, LogLoadStatus, NinjaDepsLog,
-    NinjaLog, RunOptions, WatchmanMode, COMPAT_NINJA_VERSION,
+    run_build, stat_path, to_cached, write_snapshot, BuildDb, EventFormat, Graph, LogLoadStatus,
+    NinjaDepsLog, NinjaLog, RunOptions, WatchmanMode, COMPAT_NINJA_VERSION,
 };
 use tools::{print_tool_list, run_tool, ToolContext};
 
@@ -60,6 +60,15 @@ fn main() -> ExitCode {
             eprintln!(
                 "jonin: error: invalid --watchman mode '{other}' (expected auto, force, or off)"
             );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let event_format = match cli.events.as_str() {
+        "none" => EventFormat::None,
+        "json" => EventFormat::Json,
+        other => {
+            eprintln!("jonin: error: invalid --events format '{other}' (expected none or json)");
             return ExitCode::FAILURE;
         }
     };
@@ -169,6 +178,7 @@ fn main() -> ExitCode {
                 seed_edge_weights: cli.seed_edge_weights.clone(),
                 watchman: watchman_mode,
                 use_digests: cli.digest,
+                event_format,
             };
             match run_build(&mut graph, &mut db, &gen_opts) {
                 Ok(gen_summary) if gen_summary.failures > 0 => return ExitCode::FAILURE,
@@ -222,6 +232,7 @@ fn main() -> ExitCode {
         seed_edge_weights: cli.seed_edge_weights,
         watchman: watchman_mode,
         use_digests: cli.digest,
+        event_format,
     };
 
     let summary = match run_build(&mut graph, &mut db, &opts) {

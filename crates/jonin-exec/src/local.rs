@@ -150,7 +150,8 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
             return ActionResult {
                 edge: spec.edge,
                 exit_code: 1,
-                output: format!("failed to write rspfile '{rsp_path}': {err}\n").into_bytes(),
+                stdout: Vec::new(),
+                stderr: format!("failed to write rspfile '{rsp_path}': {err}\n").into_bytes(),
                 discovered_deps: Vec::new(),
                 output_states: Vec::new(),
                 duration: start.elapsed(),
@@ -165,7 +166,7 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
         cmd.env(k, v);
     }
 
-    let (exit_code, mut combined_output, peak_rss_bytes) =
+    let (exit_code, mut stdout, mut stderr, peak_rss_bytes) =
         run_command_with_rss(&mut cmd, &spec.command, spec.is_console, job_raw);
 
     let mut discovered_deps = Vec::new();
@@ -193,10 +194,18 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
                 }
             }
             DepMode::Msvc { prefix } => {
-                let text = String::from_utf8_lossy(&combined_output);
-                let (filtered, includes) = parse_msvc_show_includes(&text, prefix.as_deref());
-                discovered_deps = includes;
-                combined_output = filtered.into_bytes();
+                if !stdout.is_empty() {
+                    let text = String::from_utf8_lossy(&stdout);
+                    let (filtered, includes) = parse_msvc_show_includes(&text, prefix.as_deref());
+                    discovered_deps.extend(includes);
+                    stdout = filtered.into_bytes();
+                }
+                if !stderr.is_empty() {
+                    let text = String::from_utf8_lossy(&stderr);
+                    let (filtered, includes) = parse_msvc_show_includes(&text, prefix.as_deref());
+                    discovered_deps.extend(includes);
+                    stderr = filtered.into_bytes();
+                }
             }
         }
     }
@@ -213,7 +222,8 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
     ActionResult {
         edge: spec.edge,
         exit_code,
-        output: combined_output,
+        stdout,
+        stderr,
         discovered_deps,
         output_states,
         duration: start.elapsed(),
@@ -226,7 +236,7 @@ fn run_command_with_rss(
     command_text: &str,
     is_console: bool,
     job_raw: usize,
-) -> (i32, Vec<u8>, u64) {
+) -> (i32, Vec<u8>, Vec<u8>, u64) {
     if is_console {
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -242,6 +252,7 @@ fn run_command_with_rss(
         Err(err) => {
             return (
                 1,
+                Vec::new(),
                 format!("failed to spawn command '{command_text}': {err}\n").into_bytes(),
                 0,
             );
@@ -260,13 +271,13 @@ fn run_command_with_rss(
     #[cfg(not(windows))]
     let _ = job_raw;
 
-    let combined = if is_console {
-        Vec::new()
+    let (out_bytes, err_bytes) = if is_console {
+        (Vec::new(), Vec::new())
     } else {
         use std::io::Read as _;
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
-        let (out_bytes, err_bytes) = thread::scope(|s| {
+        thread::scope(|s| {
             let err_handle = s.spawn(move || {
                 let mut buf = Vec::new();
                 if let Some(ref mut r) = stderr {
@@ -280,10 +291,7 @@ fn run_command_with_rss(
             }
             let err_buf = err_handle.join().unwrap_or_default();
             (out_buf, err_buf)
-        });
-        let mut merged = out_bytes;
-        merged.extend_from_slice(&err_bytes);
-        merged
+        })
     };
 
     let exit_code = match child.wait() {
@@ -291,6 +299,7 @@ fn run_command_with_rss(
         Err(err) => {
             return (
                 1,
+                out_bytes,
                 format!("failed to wait on command '{command_text}': {err}\n").into_bytes(),
                 0,
             );
@@ -303,7 +312,7 @@ fn run_command_with_rss(
         .unwrap_or_else(|| query_child_peak_rss(&child));
     #[cfg(not(windows))]
     let peak_rss = query_child_peak_rss(&child);
-    (exit_code, combined, peak_rss)
+    (exit_code, out_bytes, err_bytes, peak_rss)
 }
 
 #[cfg(windows)]
@@ -700,8 +709,51 @@ mod tests {
         let res = &results[0];
         assert_eq!(res.exit_code, 0);
         assert_eq!(res.discovered_deps, vec!["src/foo.h"]);
-        assert!(String::from_utf8_lossy(&res.output).contains("real warning"));
-        assert!(!String::from_utf8_lossy(&res.output).contains("Note: including file:"));
+        assert!(String::from_utf8_lossy(&res.stdout).contains("real warning"));
+        assert!(!String::from_utf8_lossy(&res.stdout).contains("Note: including file:"));
+        assert_eq!(res.stderr, Vec::<u8>::new());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_executor_captures_stdout_and_stderr_separately() {
+        let dir = std::env::temp_dir().join(format!("jonin-exec-stdio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let command = if cfg!(windows) {
+            "echo out_line&& echo err_line 1>&2"
+        } else {
+            "printf 'out_line\\n' && printf 'err_line\\n' >&2"
+        };
+
+        let mut exec = LocalExecutor::new();
+        exec.submit(ActionSpec {
+            edge: EdgeId(2),
+            command: command.to_owned(),
+            working_dir: dir.clone(),
+            pool: PoolId::DEFAULT,
+            is_console: false,
+            outputs: Vec::new(),
+            rspfile: None,
+            keep_rsp: false,
+            dep_mode: DepMode::None,
+            restat: false,
+            env_overrides: Vec::new(),
+        })
+        .expect("submit");
+
+        let results = exec.poll_completed(None).expect("poll");
+        assert_eq!(results.len(), 1);
+        let res = &results[0];
+        assert_eq!(res.exit_code, 0);
+        let out_str = String::from_utf8_lossy(&res.stdout);
+        let err_str = String::from_utf8_lossy(&res.stderr);
+        assert!(out_str.contains("out_line"));
+        assert!(!out_str.contains("err_line"));
+        assert!(err_str.contains("err_line"));
+        assert!(!err_str.contains("out_line"));
 
         let _ = fs::remove_dir_all(&dir);
     }

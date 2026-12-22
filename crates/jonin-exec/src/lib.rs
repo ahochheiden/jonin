@@ -63,5 +63,6 @@ pub struct ActionResult {
 pub trait Executor {
     fn submit(&mut self, action: ActionSpec) -> io::Result<TaskHandle>;
     fn poll_completed(&mut self, timeout: Option<Duration>) -> io::Result<Vec<ActionResult>>;
+    fn waker(&self) -> Box<dyn Fn() + Send>;
     fn cancel(&mut self, handle: TaskHandle) -> io::Result<()>;
 }

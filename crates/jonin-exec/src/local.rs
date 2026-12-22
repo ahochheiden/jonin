@@ -34,8 +34,8 @@ pub struct LocalExecutor {
     in_flight: usize,
     workers: usize,
     work: Arc<WorkQueue>,
-    tx: Sender<ActionResult>,
-    rx: Receiver<ActionResult>,
+    tx: Sender<Option<ActionResult>>,
+    rx: Receiver<Option<ActionResult>>,
     #[cfg(windows)]
     job: Option<WinJobObject>,
 }
@@ -95,7 +95,7 @@ impl Executor for LocalExecutor {
 
         if action.is_console {
             let result = execute_one(&action, job_raw, None);
-            let _ = self.tx.send(result);
+            let _ = self.tx.send(Some(result));
             return Ok(handle);
         }
 
@@ -152,15 +152,22 @@ impl Executor for LocalExecutor {
         };
 
         let mut results = Vec::new();
-        if let Some(res) = first {
-            self.in_flight -= 1;
-            results.push(res);
-            while let Ok(more) = self.rx.try_recv() {
+        let mut next = first;
+        while let Some(message) = next {
+            if let Some(res) = message {
                 self.in_flight -= 1;
-                results.push(more);
+                results.push(res);
             }
+            next = self.rx.try_recv().ok();
         }
         Ok(results)
+    }
+
+    fn waker(&self) -> Box<dyn Fn() + Send> {
+        let tx = self.tx.clone();
+        Box::new(move || {
+            let _ = tx.send(None);
+        })
     }
 
     fn cancel(&mut self, _handle: TaskHandle) -> io::Result<()> {
@@ -203,7 +210,7 @@ impl StderrDrain {
     }
 }
 
-fn run_worker(work: &WorkQueue, tx: &Sender<ActionResult>, job_raw: usize) {
+fn run_worker(work: &WorkQueue, tx: &Sender<Option<ActionResult>>, job_raw: usize) {
     let drain = StderrDrain::spawn();
     loop {
         let action = {
@@ -221,7 +228,7 @@ fn run_worker(work: &WorkQueue, tx: &Sender<ActionResult>, job_raw: usize) {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let _ = tx.send(execute_one(&action, job_raw, drain.as_ref()));
+        let _ = tx.send(Some(execute_one(&action, job_raw, drain.as_ref())));
     }
 }
 
@@ -896,6 +903,36 @@ mod tests {
     fn local_executor_accepts_an_empty_depfile() {
         let res = depfile_result("empty-depfile", "\n");
         assert_eq!((res.exit_code, res.discovered_deps), (0, Vec::new()));
+    }
+
+    #[test]
+    fn local_executor_poll_returns_when_woken() {
+        let mut exec = LocalExecutor::new();
+        exec.submit(ActionSpec {
+            edge: EdgeId(0),
+            command: String::from(if cfg!(windows) {
+                "ping -n 2 127.0.0.1 > NUL"
+            } else {
+                "sleep 1"
+            }),
+            working_dir: std::env::temp_dir(),
+            pool: PoolId::DEFAULT,
+            is_console: false,
+            outputs: Vec::new(),
+            rspfile: None,
+            keep_rsp: false,
+            dep_mode: DepMode::None,
+            restat: false,
+            env_overrides: Vec::new(),
+            path_style: PathStyle::NATIVE,
+            digest_outputs: false,
+            dep_states: None,
+        })
+        .expect("submit");
+
+        exec.waker()();
+        assert!(exec.poll_completed(None).expect("woken poll").is_empty());
+        assert_eq!(exec.poll_completed(None).expect("poll").len(), 1);
     }
 
     #[cfg(windows)]

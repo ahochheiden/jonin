@@ -286,6 +286,9 @@ pub fn run_build_with_executor<E: Executor>(
         opts.verbose,
         opts.quiet,
     );
+    if let Some(client) = jobserver_client.as_mut() {
+        let _ = client.wake_on_token(executor.waker());
+    }
 
     let mut sched = ReadyScheduler::from_dirty_edges(graph, &plan.dirty_edges, edge_weights);
     let mut buckets = vec![Bucket::Light; graph.edge_count()];
@@ -329,9 +332,11 @@ pub fn run_build_with_executor<E: Executor>(
 
     while sched.remaining() > 0 && !interrupted() && !command_interrupted {
         sched.pressure = mem_monitor.sample();
+        let mut token_starved = false;
         while failures < max_failures && sched.has_ready() {
             let slot = if let Some(client) = jobserver_client.as_mut() {
                 let Some(s) = client.try_acquire() else {
+                    token_starved = true;
                     break;
                 };
                 Some(s)
@@ -456,16 +461,25 @@ pub fn run_build_with_executor<E: Executor>(
             break;
         }
 
-        let poll_timeout =
-            if jobserver_client.is_some() && sched.has_ready() && failures < max_failures {
-                Some(Duration::from_millis(10))
-            } else if printer.is_multiline() {
-                Some(Duration::from_millis(100))
+        let token_wakes = jobserver_client.as_ref().is_some_and(|client| {
+            if token_starved {
+                client.request_token()
             } else {
-                None
-            };
+                client.cancel_request();
+                false
+            }
+        });
+        let poll_timeout = if jobserver_client.is_some()
+            && sched.has_ready()
+            && failures < max_failures
+            && !token_wakes
+        {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(100)
+        };
         let completed = executor
-            .poll_completed(poll_timeout)
+            .poll_completed(Some(poll_timeout))
             .map_err(|err| BuildError::Exec(err.to_string()))?;
 
         for res in completed {

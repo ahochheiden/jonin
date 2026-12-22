@@ -268,7 +268,7 @@ impl NinjaLog {
             return out.flush();
         }
 
-        let mut log = Self::load(path, true).map_or_default(|(l, _)| l);
+        let mut log = Self::load(path, true).map(|(l, _)| l).unwrap_or_default();
         for entry in entries {
             log.record(entry.clone());
         }

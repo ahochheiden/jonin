@@ -320,7 +320,8 @@ fn load_or_migrate_db(base_dir: &Path, db_path: &Path) -> BuildDb {
     let log = NinjaLog::load(&ninja_log_path, false)
         .ok()
         .filter(|(_, status)| *status == LogLoadStatus::Loaded)
-        .map_or_default(|(l, _)| l);
+        .map(|(l, _)| l)
+        .unwrap_or_default();
     let deps = NinjaDepsLog::load_file(&ninja_deps_path)
         .ok()
         .flatten()

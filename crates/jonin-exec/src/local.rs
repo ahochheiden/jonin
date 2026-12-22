@@ -1,9 +1,11 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,11 +15,25 @@ use jonin_state::{file_fingerprint, parse_depfile, parse_msvc_show_includes, Cac
 
 use crate::{ActionResult, ActionSpec, DepMode, Executor, TaskHandle};
 
-/// Synchronous local subprocess executor backed by an OS thread per active task
-/// and a completion channel (zero async runtime overhead).
+#[derive(Default)]
+struct WorkQueue {
+    state: Mutex<WorkState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct WorkState {
+    queue: VecDeque<ActionSpec>,
+    closed: bool,
+}
+
+/// Synchronous local subprocess executor backed by a pool of OS threads that grows to the
+/// number of concurrent tasks, and a completion channel (zero async runtime overhead).
 pub struct LocalExecutor {
     next_id: u64,
     in_flight: usize,
+    workers: usize,
+    work: Arc<WorkQueue>,
     tx: Sender<ActionResult>,
     rx: Receiver<ActionResult>,
     #[cfg(windows)]
@@ -36,6 +52,8 @@ impl LocalExecutor {
         Self {
             next_id: 1,
             in_flight: 0,
+            workers: 0,
+            work: Arc::default(),
             tx,
             rx,
             #[cfg(windows)]
@@ -47,6 +65,13 @@ impl LocalExecutor {
 
     pub fn in_flight(&self) -> usize {
         self.in_flight
+    }
+
+    fn lock_work(&self) -> MutexGuard<'_, WorkState> {
+        self.work
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn job_raw(&self) -> usize {
@@ -74,13 +99,27 @@ impl Executor for LocalExecutor {
             return Ok(handle);
         }
 
+        let edge = action.edge;
+        self.lock_work().queue.push_back(action);
+        if self.workers >= self.in_flight {
+            self.work.wake.notify_one();
+            return Ok(handle);
+        }
+
+        let work = Arc::clone(&self.work);
         let tx = self.tx.clone();
-        thread::Builder::new()
-            .name(format!("jonin-exec-{}", handle.0))
-            .spawn(move || {
-                let result = execute_one(&action, job_raw);
-                let _ = tx.send(result);
-            })?;
+        let spawned = thread::Builder::new()
+            .name(format!("jonin-exec-{}", self.workers + 1))
+            .spawn(move || run_worker(&work, &tx, job_raw));
+        match spawned {
+            Ok(_) => self.workers += 1,
+            Err(err) if self.workers == 0 => {
+                self.lock_work().queue.retain(|queued| queued.edge != edge);
+                self.in_flight -= 1;
+                return Err(err);
+            }
+            Err(_) => self.work.wake.notify_one(),
+        }
 
         Ok(handle)
     }
@@ -126,6 +165,37 @@ impl Executor for LocalExecutor {
 
     fn cancel(&mut self, _handle: TaskHandle) -> io::Result<()> {
         Ok(())
+    }
+}
+
+impl Drop for LocalExecutor {
+    fn drop(&mut self) {
+        let mut state = self.lock_work();
+        state.closed = true;
+        state.queue.clear();
+        drop(state);
+        self.work.wake.notify_all();
+    }
+}
+
+fn run_worker(work: &WorkQueue, tx: &Sender<ActionResult>, job_raw: usize) {
+    loop {
+        let action = {
+            let mut state = work.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(action) = state.queue.pop_front() {
+                    break action;
+                }
+                if state.closed {
+                    return;
+                }
+                state = work
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let _ = tx.send(execute_one(&action, job_raw));
     }
 }
 
@@ -685,6 +755,38 @@ mod tests {
         assert!(!dir.join("obj/a.o.d").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_executor_reuses_worker_threads() {
+        let command = if cfg!(windows) {
+            "cmd /c exit 0"
+        } else {
+            "true"
+        };
+        let mut exec = LocalExecutor::new();
+        for i in 0..8 {
+            exec.submit(ActionSpec {
+                edge: EdgeId(i),
+                command: command.to_owned(),
+                working_dir: std::env::temp_dir(),
+                pool: PoolId::DEFAULT,
+                is_console: false,
+                outputs: Vec::new(),
+                rspfile: None,
+                keep_rsp: false,
+                dep_mode: DepMode::None,
+                restat: false,
+                env_overrides: Vec::new(),
+                path_style: PathStyle::NATIVE,
+                digest_outputs: false,
+                dep_states: None,
+            })
+            .expect("submit");
+            let results = exec.poll_completed(None).expect("poll");
+            assert_eq!((results.len(), results[0].exit_code), (1, 0));
+        }
+        assert_eq!(exec.workers, 1);
     }
 
     fn depfile_result(name: &str, depfile_content: &str) -> ActionResult {

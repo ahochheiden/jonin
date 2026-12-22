@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use hashbrown::HashMap;
 use jonin_graph::{canonicalize_path, Graph, NodeId, PathStyle};
@@ -71,7 +71,6 @@ pub struct ExtraStates {
     base_dir: PathBuf,
     use_digests: bool,
     states: RwLock<HashMap<String, (FileState, u64)>>,
-    unexported: Mutex<Vec<(String, FileState)>>,
 }
 
 impl ExtraStates {
@@ -93,16 +92,12 @@ impl ExtraStates {
             st.digest = digest_path(&full)?;
         }
         let entry = (st, file_fingerprint(path, to_cached(st)));
-        let mut states = self.states.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&existing) = states.get(path) {
-            return Ok(existing);
-        }
-        states.insert(path.to_owned(), entry);
-        self.unexported
-            .lock()
+        Ok(*self
+            .states
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((path.to_owned(), st));
-        Ok(entry)
+            .entry(path.to_owned())
+            .or_insert(entry))
     }
 }
 
@@ -128,7 +123,6 @@ impl HashFs {
                 base_dir: base_dir.clone(),
                 use_digests,
                 states: RwLock::new(HashMap::new()),
-                unexported: Mutex::new(Vec::new()),
             }),
             base_dir,
             node_states: vec![None; node_count],
@@ -264,6 +258,23 @@ impl HashFs {
                     .unwrap_or_default();
                 file_fingerprint(path, to_cached(st))
             }
+        }
+    }
+
+    pub fn adopt_dep_state(&mut self, id: DbPathId, path: &str, fingerprint: u64) {
+        let idx = id as usize;
+        if idx >= self.db_path_fingerprints.len() {
+            self.db_path_fingerprints.resize(idx + 1, 0);
+        }
+        if idx >= self.db_path_states.len() {
+            self.db_path_states.resize(idx + 1, None);
+        }
+        if self.db_path_fingerprints[idx] == fingerprint {
+            return;
+        }
+        if let Some((st, fingerprint)) = self.extra_states.get(path) {
+            self.db_path_states[idx] = Some(st);
+            self.db_path_fingerprints[idx] = fingerprint;
         }
     }
 
@@ -816,16 +827,6 @@ impl HashFs {
                 db.set_file_state_by_id(i as DbPathId, to_cached(st));
             }
         }
-        let unexported = std::mem::take(
-            &mut *self
-                .extra_states
-                .unexported
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        for (path, st) in unexported {
-            db.set_file_state(&path, to_cached(st));
-        }
     }
 
     fn settle_states<'a, K: Send>(
@@ -1129,7 +1130,9 @@ mod tests {
         let mut hfs = HashFs::new(dir.clone(), graph.node_count(), false);
         let report = hfs.apply_sync_roots_scoped(&graph, &db, &[], None);
 
-        hfs.stat_extra("x.h").expect("stat x.h");
+        let (_, x_fingerprint) = hfs.stat_extra("x.h").expect("stat x.h");
+        let x = db.intern_path("x.h");
+        hfs.adopt_dep_state(x, "x.h", x_fingerprint);
         hfs.export_to_db(&graph, &mut db, &report);
         let first = db.get_file_state("a.c").expect("a.c state");
         assert!(db.get_file_state("x.h").is_some_and(|st| st.exists));
@@ -1141,7 +1144,9 @@ mod tests {
             digest: None,
         };
         hfs.update_node_state(a, "a.c", changed);
-        hfs.stat_extra("y.h").expect("stat y.h");
+        let (_, y_fingerprint) = hfs.stat_extra("y.h").expect("stat y.h");
+        let y = db.intern_path("y.h");
+        hfs.adopt_dep_state(y, "y.h", y_fingerprint);
         hfs.export_to_db(&graph, &mut db, &report);
         assert_eq!(db.get_file_state("a.c"), Some(to_cached(changed)));
         assert!(db.get_file_state("x.h").is_some_and(|st| st.exists));
@@ -1187,6 +1192,38 @@ mod tests {
             assert_eq!(linked.node_state(node), plain.node_state(node));
             assert!(linked.node_state(node).is_some_and(|st| st.exists));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hashfs_exports_dep_state_seen_after_sync() {
+        let dir = std::env::temp_dir().join(format!("jonin-hashfs-adopt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("dep.h"), b"v1").expect("write dep.h");
+
+        let graph = GraphBuilder::new(PathStyle::NATIVE).finish();
+        let mut db = BuildDb::new();
+        let dep = db.intern_path("dep.h");
+        let scope = SyncScope {
+            wanted_nodes: &[],
+            wanted_db_paths: &[dep],
+        };
+        let mut hfs = HashFs::new(dir.clone(), graph.node_count(), false);
+        hfs.link_paths(&graph, &mut db);
+        let report = hfs.apply_sync_roots_scoped(&graph, &db, &[], Some(&scope));
+        hfs.compute_fingerprints(&graph, &db);
+        hfs.export_to_db(&graph, &mut db, &report);
+        assert_eq!(db.get_file_state("dep.h").map(|st| st.size), Some(2));
+
+        fs::write(dir.join("dep.h"), b"v2 longer").expect("rewrite dep.h");
+        let (_, fingerprint) = hfs.stat_extra("dep.h").expect("stat dep.h");
+        hfs.adopt_dep_state(dep, "dep.h", fingerprint);
+        assert_eq!(hfs.db_path_fingerprint(&graph, &db, dep), fingerprint);
+        hfs.export_to_db(&graph, &mut db, &report);
+        hfs.export_to_db(&graph, &mut db, &report);
+        assert_eq!(db.get_file_state("dep.h").map(|st| st.size), Some(9));
 
         let _ = fs::remove_dir_all(&dir);
     }

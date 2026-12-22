@@ -564,11 +564,16 @@ pub fn run_build_with_executor<E: Executor>(
                     })
                     .collect();
             }
-            for (fingerprint, &dep_id) in dep_fingerprints.iter_mut().zip(&dep_ids) {
-                if let Some(node) = hfs.node_for_db_path(graph, db, dep_id) {
-                    if hfs.node_state(node).is_some() {
+            for ((fingerprint, &dep_id), dep) in dep_fingerprints
+                .iter_mut()
+                .zip(&dep_ids)
+                .zip(&canonical_deps)
+            {
+                match hfs.node_for_db_path(graph, db, dep_id) {
+                    Some(node) if hfs.node_state(node).is_some() => {
                         *fingerprint = hfs.node_fingerprint(graph, node);
                     }
+                    _ => hfs.adopt_dep_state(dep_id, dep, *fingerprint),
                 }
             }
 

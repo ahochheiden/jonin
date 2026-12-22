@@ -8,6 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
 
 jobs:
   test:
@@ -19,6 +20,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/checkout@v4
+    - name: Authenticate for the private watchman-rs dependency
+      shell: bash
+      run: git config --global url."https://x-access-token:${{ secrets.WATCHMAN_RS_TOKEN }}@github.com/ahochheiden/watchman-rs".insteadOf "https://github.com/ahochheiden/watchman-rs"
     - uses: dtolnay/rust-toolchain@beta
     - uses: Swatinem/rust-cache@v2
     - name: Run tests
@@ -29,6 +33,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - name: Authenticate for the private watchman-rs dependency
+      shell: bash
+      run: git config --global url."https://x-access-token:${{ secrets.WATCHMAN_RS_TOKEN }}@github.com/ahochheiden/watchman-rs".insteadOf "https://github.com/ahochheiden/watchman-rs"
     - uses: dtolnay/rust-toolchain@beta
       with:
         components: clippy
@@ -41,6 +48,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - name: Authenticate for the private watchman-rs dependency
+      shell: bash
+      run: git config --global url."https://x-access-token:${{ secrets.WATCHMAN_RS_TOKEN }}@github.com/ahochheiden/watchman-rs".insteadOf "https://github.com/ahochheiden/watchman-rs"
     - uses: dtolnay/rust-toolchain@beta
       with:
         components: rustfmt

@@ -520,7 +520,6 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Graph, SnapshotError> {
         edge_pool,
         edge_flags,
         edge_bindings,
-        edge_weight: vec![0; edge_count],
         edge_io,
         edge_in_offsets,
         edge_inputs,

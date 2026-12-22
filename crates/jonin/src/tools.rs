@@ -900,7 +900,7 @@ fn tool_critpath(
 
     let topo = collect_edges_for_targets(graph, &targets)?;
     let mut durations: HashMap<EdgeId, i64> = HashMap::with_capacity(topo.len());
-    compute_critical_path_weights(graph, &topo, EdgeWeighting::Tiers, |g, edge| {
+    let weights = compute_critical_path_weights(graph, &topo, EdgeWeighting::Tiers, |g, edge| {
         let mut ms = -1i64;
         for &out_nid in g.edge_all_outputs(edge) {
             let p = g.node_path(out_nid);
@@ -923,7 +923,7 @@ fn tool_critpath(
         .iter()
         .copied()
         .filter(|&e| !graph.is_phony_edge(e))
-        .max_by_key(|&e| graph.edge_weight[e.0 as usize])
+        .max_by_key(|&e| weights[e.0 as usize])
     else {
         writeln!(out, "critical path: (empty)")?;
         return Ok(());
@@ -939,9 +939,7 @@ fn tool_critpath(
                 if !durations.contains_key(&dep_edge) {
                     continue;
                 }
-                if best_next.is_none_or(|b| {
-                    graph.edge_weight[dep_edge.0 as usize] > graph.edge_weight[b.0 as usize]
-                }) {
+                if best_next.is_none_or(|b| weights[dep_edge.0 as usize] > weights[b.0 as usize]) {
                     best_next = Some(dep_edge);
                 }
             }
@@ -960,11 +958,11 @@ fn tool_critpath(
         out,
         "critical path ({} edges, top weight {}, recorded duration {} ms):",
         chain.len(),
-        graph.edge_weight[chain[0].0 as usize],
+        weights[chain[0].0 as usize],
         total_ms
     )?;
     for (idx, &edge) in chain.iter().enumerate() {
-        let weight = graph.edge_weight[edge.0 as usize];
+        let weight = weights[edge.0 as usize];
         let ms = durations.get(&edge).copied().unwrap_or(-1);
         let label = graph
             .edge_all_outputs(edge)

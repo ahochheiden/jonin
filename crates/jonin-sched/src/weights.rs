@@ -44,15 +44,17 @@ impl EdgeWeighting {
 }
 
 /// Compute bottom up critical path weights for `wanted_edges` (given in topological order:
-/// dependencies before dependents) and store them in `graph.edge_weight`.
+/// dependencies before dependents), indexed by edge.
 pub fn compute_critical_path_weights<F>(
-    graph: &mut Graph,
+    graph: &Graph,
     wanted_edges: &[EdgeId],
     weighting: EdgeWeighting,
     mut prev_elapsed_ms: F,
-) where
+) -> Vec<i64>
+where
     F: FnMut(&Graph, EdgeId) -> i64,
 {
+    let mut weights = vec![0i64; graph.edge_count()];
     for &edge in wanted_edges.iter().rev() {
         let ei = edge.0 as usize;
         let self_weight =
@@ -60,14 +62,15 @@ pub fn compute_critical_path_weights<F>(
         let mut max_downstream = 0i64;
         for &out_node in graph.edge_all_outputs(edge) {
             for &dependent in graph.node_out_edges(out_node) {
-                let w = graph.edge_weight[dependent.0 as usize];
+                let w = weights[dependent.0 as usize];
                 if w > max_downstream {
                     max_downstream = w;
                 }
             }
         }
-        graph.edge_weight[ei] = self_weight + max_downstream;
+        weights[ei] = self_weight + max_downstream;
     }
+    weights
 }
 
 #[cfg(test)]
@@ -174,7 +177,7 @@ mod tests {
             })
             .expect("ephony");
 
-        let mut graph = b.finish();
+        let graph = b.finish();
         let topo = [ea, eb, elink, ephony];
         let elapsed = |_: &Graph, e| {
             if e == ea {
@@ -187,18 +190,19 @@ mod tests {
                 0
             }
         };
-        compute_critical_path_weights(&mut graph, &topo, EdgeWeighting::Tiers, elapsed);
+        let weights = compute_critical_path_weights(&graph, &topo, EdgeWeighting::Tiers, elapsed);
 
-        assert_eq!(graph.edge_weight[ephony.0 as usize], TIER_PHONY);
-        assert_eq!(graph.edge_weight[elink.0 as usize], TIER_MASSIVE);
-        assert_eq!(graph.edge_weight[ea.0 as usize], TIER_HEAVY + TIER_MASSIVE);
-        assert_eq!(graph.edge_weight[eb.0 as usize], TIER_SHORT + TIER_MASSIVE);
+        assert_eq!(weights[ephony.0 as usize], TIER_PHONY);
+        assert_eq!(weights[elink.0 as usize], TIER_MASSIVE);
+        assert_eq!(weights[ea.0 as usize], TIER_HEAVY + TIER_MASSIVE);
+        assert_eq!(weights[eb.0 as usize], TIER_SHORT + TIER_MASSIVE);
 
-        compute_critical_path_weights(&mut graph, &topo, EdgeWeighting::Duration, elapsed);
+        let weights =
+            compute_critical_path_weights(&graph, &topo, EdgeWeighting::Duration, elapsed);
 
-        assert_eq!(graph.edge_weight[ephony.0 as usize], 0);
-        assert_eq!(graph.edge_weight[elink.0 as usize], 90_000);
-        assert_eq!(graph.edge_weight[ea.0 as usize], 110_000);
-        assert_eq!(graph.edge_weight[eb.0 as usize], 90_001);
+        assert_eq!(weights[ephony.0 as usize], 0);
+        assert_eq!(weights[elink.0 as usize], 90_000);
+        assert_eq!(weights[ea.0 as usize], 110_000);
+        assert_eq!(weights[eb.0 as usize], 90_001);
     }
 }

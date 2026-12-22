@@ -39,12 +39,13 @@ pub struct ReadyScheduler {
     had_changed_input: Vec<bool>,
     is_dirty: Vec<bool>,
     passthrough: Vec<bool>,
+    edge_weight: Vec<i64>,
     remaining_dirty: usize,
     total_active: usize,
 }
 
 impl ReadyScheduler {
-    pub fn from_dirty_edges(graph: &Graph, dirty_edges: &[EdgeId]) -> Self {
+    pub fn from_dirty_edges(graph: &Graph, dirty_edges: &[EdgeId], edge_weight: Vec<i64>) -> Self {
         let edge_count = graph.edge_count();
         let pool_count = graph.pool_count();
 
@@ -86,7 +87,7 @@ impl ReadyScheduler {
             if in_degree[edge.0 as usize] == 0 {
                 let pool = graph.edge_pool[edge.0 as usize].0 as usize;
                 pool_ready[pool].push(ReadyEntry {
-                    weight: graph.edge_weight[edge.0 as usize],
+                    weight: edge_weight[edge.0 as usize],
                     order: Reverse(edge.0),
                     edge,
                 });
@@ -108,6 +109,7 @@ impl ReadyScheduler {
             had_changed_input,
             is_dirty,
             passthrough,
+            edge_weight,
             remaining_dirty: dirty_edges.len(),
             total_active: 0,
         }
@@ -120,6 +122,10 @@ impl ReadyScheduler {
 
     pub fn active_heavy_count(&self) -> usize {
         self.active_heavy
+    }
+
+    pub fn edge_weights(&self) -> &[i64] {
+        &self.edge_weight
     }
 
     pub fn remaining(&self) -> usize {
@@ -312,7 +318,7 @@ impl ReadyScheduler {
                 } else {
                     let dep_pool = graph.edge_pool[di].0 as usize;
                     self.pool_ready[dep_pool].push(ReadyEntry {
-                        weight: graph.edge_weight[di],
+                        weight: self.edge_weight[di],
                         order: Reverse(dep.0),
                         edge: dep,
                     });
@@ -396,12 +402,8 @@ mod tests {
                 .expect("edge");
             edges.push(e);
         }
-        let mut graph = b.finish();
-        graph.edge_weight[0] = 4;
-        graph.edge_weight[1] = 64;
-        graph.edge_weight[2] = 16;
-
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &edges);
+        let graph = b.finish();
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &edges, vec![4, 64, 16]);
         assert_eq!(sched.pop_next(), Some(EdgeId(1)));
         // Edge 2 is in link_pool (depth 1, occupied), so edge 0 runs next.
         assert_eq!(sched.pop_next(), Some(EdgeId(0)));
@@ -450,7 +452,11 @@ mod tests {
         let consume = add(r, &[alias, o1], &[top]);
         let graph = b.finish();
 
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[generate, consume]);
+        let mut sched = ReadyScheduler::from_dirty_edges(
+            &graph,
+            &[generate, consume],
+            vec![0; graph.edge_count()],
+        );
         assert_eq!(sched.pop_next(), Some(generate));
         assert_eq!(sched.pop_next(), None);
         sched.mark_finished(&graph, generate);
@@ -500,7 +506,11 @@ mod tests {
     #[test]
     fn scheduler_prunes_through_phony_chain_when_output_is_unchanged() {
         let (graph, generate, consume, direct) = phony_chain_graph();
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[generate, consume, direct]);
+        let mut sched = ReadyScheduler::from_dirty_edges(
+            &graph,
+            &[generate, consume, direct],
+            vec![0; graph.edge_count()],
+        );
         assert_eq!(sched.pop_next(), Some(generate));
         assert_eq!(sched.pop_next(), None);
         assert_eq!(
@@ -516,7 +526,11 @@ mod tests {
     #[test]
     fn scheduler_drops_dependents_behind_phony_chain_on_failure() {
         let (graph, generate, consume, direct) = phony_chain_graph();
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[generate, consume, direct]);
+        let mut sched = ReadyScheduler::from_dirty_edges(
+            &graph,
+            &[generate, consume, direct],
+            vec![0; graph.edge_count()],
+        );
         assert_eq!(sched.pop_next(), Some(generate));
         sched.mark_failed(&graph, generate);
         assert_eq!(sched.pop_next(), None);
@@ -560,7 +574,8 @@ mod tests {
             })
             .expect("e1");
         let graph = b.finish();
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &[e0, e1]);
+        let mut sched =
+            ReadyScheduler::from_dirty_edges(&graph, &[e0, e1], vec![0; graph.edge_count()]);
         sched.pressure = MemoryPressure::Red;
         // Never deadlocks when 0 jobs are active, then pauses until active drops back to 0.
         assert_eq!(sched.pop_next(), Some(e0));
@@ -595,12 +610,8 @@ mod tests {
                 .expect("edge");
             edges.push(e);
         }
-        let mut graph = b.finish();
-        graph.edge_weight[0] = 64;
-        graph.edge_weight[1] = 64;
-        graph.edge_weight[2] = 1;
-
-        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &edges);
+        let graph = b.finish();
+        let mut sched = ReadyScheduler::from_dirty_edges(&graph, &edges, vec![64, 64, 1]);
         sched.set_edge_buckets(vec![Bucket::Heavy, Bucket::Heavy, Bucket::Light], 1);
         sched.pressure = MemoryPressure::Yellow;
 

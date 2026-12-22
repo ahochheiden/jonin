@@ -93,6 +93,7 @@ pub struct BuildSummary {
     pub sync_elapsed: Duration,
     pub plan_elapsed: Duration,
     pub build_elapsed: Duration,
+    pub edge_weights: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -214,15 +215,17 @@ pub fn run_build_with_executor<E: Executor>(
             sync_elapsed,
             plan_elapsed,
             build_elapsed: Duration::ZERO,
+            edge_weights: Vec::new(),
         });
     }
 
     events.emit_plan(plan.dirty_edges.len(), plan.wanted_edges.len());
 
     let seed_log = load_seed_weights(graph, opts)?;
-    compute_critical_path_weights(graph, &plan.wanted_edges, opts.edge_weighting, |g, edge| {
-        edge_prev_elapsed_ms(g, &hfs, db, seed_log.as_ref(), edge)
-    });
+    let edge_weights =
+        compute_critical_path_weights(graph, &plan.wanted_edges, opts.edge_weighting, |g, edge| {
+            edge_prev_elapsed_ms(g, &hfs, db, seed_log.as_ref(), edge)
+        });
 
     if opts.dry_run {
         if events.is_enabled() {
@@ -256,6 +259,7 @@ pub fn run_build_with_executor<E: Executor>(
             sync_elapsed,
             plan_elapsed,
             build_elapsed: Duration::ZERO,
+            edge_weights,
         });
     }
 
@@ -277,7 +281,7 @@ pub fn run_build_with_executor<E: Executor>(
         opts.quiet,
     );
 
-    let mut sched = ReadyScheduler::from_dirty_edges(graph, &plan.dirty_edges);
+    let mut sched = ReadyScheduler::from_dirty_edges(graph, &plan.dirty_edges, edge_weights);
     let mut buckets = vec![Bucket::Light; graph.edge_count()];
     for &edge in &plan.dirty_edges {
         let mut peak_rss = 0u64;
@@ -807,6 +811,7 @@ pub fn run_build_with_executor<E: Executor>(
         sync_elapsed,
         plan_elapsed,
         build_elapsed: build_start.elapsed(),
+        edge_weights: sched.edge_weights().to_vec(),
     })
 }
 
@@ -1740,8 +1745,7 @@ mod tests {
 
         let summary = run_build(&mut graph, &mut db, &opts).expect("dry run with seed");
         assert_eq!(summary.plan.dirty_edges.len(), 2);
-        assert_eq!(graph.edge_weight[0], 1);
-        assert_eq!(graph.edge_weight[1], 64);
+        assert_eq!(summary.edge_weights[..2], [1, 64]);
 
         let _ = fs::remove_dir_all(&dir);
     }

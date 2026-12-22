@@ -189,10 +189,10 @@ fn query_os_terminal_width() -> Option<usize> {
     #[repr(C)]
     #[derive(Default)]
     struct WinSize {
-        ws_row: u16,
-        ws_col: u16,
-        ws_xpixel: u16,
-        ws_ypixel: u16,
+        row: u16,
+        col: u16,
+        xpixel: u16,
+        ypixel: u16,
     }
 
     #[cfg(target_os = "linux")]
@@ -208,8 +208,8 @@ fn query_os_terminal_width() -> Option<usize> {
         let mut ws = WinSize::default();
         // SAFETY: `ioctl(1, TIOCGWINSZ, &mut ws)` writes terminal dimensions into `ws`.
         let rc = unsafe { ioctl(1, TIOCGWINSZ, &raw mut ws) };
-        if rc == 0 && ws.ws_col > 0 {
-            return Some(usize::from(ws.ws_col));
+        if rc == 0 && ws.col > 0 {
+            return Some(usize::from(ws.col));
         }
     }
     None

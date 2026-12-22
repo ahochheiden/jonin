@@ -503,6 +503,7 @@ impl HashFs {
                         HashMap::new()
                     };
 
+                    let mut folded_db_index: Option<HashMap<String, DbPathId>> = None;
                     for delta in &valid_roots {
                         for changed in &delta.changed_paths {
                             let changed_abs = if is_absolute_canonical(changed, style) {
@@ -541,6 +542,12 @@ impl HashFs {
                             if matched_db.is_none() && !parent_db_index.is_empty() {
                                 let key = lookup_key(&changed_abs, style);
                                 matched_db = parent_db_index.get(&key).copied();
+                            }
+                            if matched_db.is_none() && style == PathStyle::Windows {
+                                let index = folded_db_index.get_or_insert_with(|| {
+                                    build_folded_db_index(db, &base_prefix, style)
+                                });
+                                matched_db = index.get(&lookup_key(&changed_abs, style)).copied();
                             }
                             if let Some(db_id) = matched_db {
                                 if wanted_db_mask[db_id as usize] {
@@ -627,6 +634,7 @@ impl HashFs {
                         HashMap::new()
                     };
 
+                    let mut folded_db_index: Option<HashMap<String, DbPathId>> = None;
                     for delta in &valid_roots {
                         for changed in &delta.changed_paths {
                             let changed_abs = if is_absolute_canonical(changed, style) {
@@ -657,6 +665,13 @@ impl HashFs {
                                 if matched_db.is_none() && !parent_db_index.is_empty() {
                                     let key = lookup_key(&changed_abs, style);
                                     matched_db = parent_db_index.get(&key).copied();
+                                }
+                                if matched_db.is_none() && style == PathStyle::Windows {
+                                    let index = folded_db_index.get_or_insert_with(|| {
+                                        build_folded_db_index(db, &base_prefix, style)
+                                    });
+                                    matched_db =
+                                        index.get(&lookup_key(&changed_abs, style)).copied();
                                 }
                                 if let Some(db_id) = matched_db {
                                     if self.db_path_states[db_id as usize].is_some() {
@@ -1014,6 +1029,24 @@ fn build_parent_db_index_subset(
         }
     }
     map
+}
+
+fn build_folded_db_index(
+    db: &BuildDb,
+    base_prefix: &str,
+    style: PathStyle,
+) -> HashMap<String, DbPathId> {
+    (0..db.path_count())
+        .map(|i| {
+            let p = db.path_str(i as DbPathId);
+            let key = if is_absolute_canonical(p, style) {
+                lookup_key(p, style)
+            } else {
+                lookup_key(&resolve_canonical_abs(base_prefix, p, style), style)
+            };
+            (key, i as DbPathId)
+        })
+        .collect()
 }
 
 fn is_external_path(path: &str) -> bool {
@@ -1488,6 +1521,54 @@ mod tests {
         fs_scoped.export_to_db(&graph, &mut db, &r_scoped);
         assert!(db.get_file_state("b.c").is_none());
         assert!(db.get_file_state("a.c").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hashfs_watchman_delta_refreshes_a_dep_recorded_with_a_lowercase_drive() {
+        let dir = std::env::temp_dir().join(format!("jonin-hashfs-drive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("dep.h"), b"v1").expect("write dep.h");
+
+        let root = normalize_root_path(&dir, PathStyle::NATIVE);
+        let mut dep_path = join_root_rel(&root, "dep.h");
+        dep_path[..1].make_ascii_lowercase();
+
+        let graph = GraphBuilder::new(PathStyle::NATIVE).finish();
+        let mut db = BuildDb::new();
+        let dep = db.intern_path(&dep_path);
+        let scope = SyncScope {
+            wanted_nodes: &[],
+            wanted_db_paths: &[dep],
+        };
+        let delta = |clock: &str, fresh: bool, changed: Vec<String>| WatchmanDelta {
+            root: root.clone(),
+            clock: clock.to_owned(),
+            is_fresh_instance: fresh,
+            changed_paths: changed,
+        };
+
+        let mut fs1 = HashFs::new(dir.clone(), graph.node_count(), false);
+        let initial = [delta("c:1", true, Vec::new())];
+        let r1 = fs1.apply_sync_roots_scoped(&graph, &db, &initial, Some(&scope));
+        fs1.export_to_db(&graph, &mut db, &r1);
+        assert_eq!(db.get_file_state(&dep_path).map(|st| st.size), Some(2));
+
+        fs::write(dir.join("dep.h"), b"v2 longer").expect("rewrite dep.h");
+        let next = [delta("c:2", false, vec![join_root_rel(&root, "dep.h")])];
+        for scoped in [true, false] {
+            let mut fs2 = HashFs::new(dir.clone(), graph.node_count(), false);
+            let r2 = fs2.apply_sync_roots_scoped(&graph, &db, &next, scoped.then_some(&scope));
+            assert!(r2.used_watchman_delta);
+            assert_eq!(
+                fs2.db_path_state(dep).map(|st| st.size),
+                Some(9),
+                "scoped: {scoped}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

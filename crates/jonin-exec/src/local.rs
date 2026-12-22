@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -94,7 +94,7 @@ impl Executor for LocalExecutor {
         let job_raw = self.job_raw();
 
         if action.is_console {
-            let result = execute_one(&action, job_raw);
+            let result = execute_one(&action, job_raw, None);
             let _ = self.tx.send(result);
             return Ok(handle);
         }
@@ -178,7 +178,33 @@ impl Drop for LocalExecutor {
     }
 }
 
+struct StderrDrain {
+    pipes: Sender<ChildStderr>,
+    output: Receiver<Vec<u8>>,
+}
+
+impl StderrDrain {
+    fn spawn() -> Option<Self> {
+        let (pipes, pipe_rx) = mpsc::channel::<ChildStderr>();
+        let (output_tx, output) = mpsc::channel();
+        thread::Builder::new()
+            .name(String::from("jonin-exec-stderr"))
+            .spawn(move || {
+                for mut pipe in pipe_rx {
+                    let mut buf = Vec::new();
+                    let _ = pipe.read_to_end(&mut buf);
+                    if output_tx.send(buf).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { pipes, output })
+    }
+}
+
 fn run_worker(work: &WorkQueue, tx: &Sender<ActionResult>, job_raw: usize) {
+    let drain = StderrDrain::spawn();
     loop {
         let action = {
             let mut state = work.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -195,11 +221,11 @@ fn run_worker(work: &WorkQueue, tx: &Sender<ActionResult>, job_raw: usize) {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let _ = tx.send(execute_one(&action, job_raw));
+        let _ = tx.send(execute_one(&action, job_raw, drain.as_ref()));
     }
 }
 
-fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
+fn execute_one(spec: &ActionSpec, job_raw: usize, drain: Option<&StderrDrain>) -> ActionResult {
     let start = Instant::now();
 
     for (_, out_path) in &spec.outputs {
@@ -240,7 +266,7 @@ fn execute_one(spec: &ActionSpec, job_raw: usize) -> ActionResult {
     }
 
     let (mut exit_code, mut stdout, mut stderr, peak_rss_bytes) =
-        run_command_with_rss(&mut cmd, &spec.command, spec.is_console, job_raw);
+        run_command_with_rss(&mut cmd, &spec.command, spec.is_console, job_raw, drain);
 
     let mut discovered_deps = Vec::new();
     if exit_code == 0 {
@@ -333,6 +359,7 @@ fn run_command_with_rss(
     command_text: &str,
     is_console: bool,
     job_raw: usize,
+    drain: Option<&StderrDrain>,
 ) -> (i32, Vec<u8>, Vec<u8>, u64) {
     if is_console {
         cmd.stdin(Stdio::inherit())
@@ -371,24 +398,42 @@ fn run_command_with_rss(
     let (out_bytes, err_bytes) = if is_console {
         (Vec::new(), Vec::new())
     } else {
-        use std::io::Read as _;
         let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        thread::scope(|s| {
-            let err_handle = s.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(ref mut r) = stderr {
-                    let _ = r.read_to_end(&mut buf);
-                }
-                buf
-            });
-            let mut out_buf = Vec::new();
+        let mut read_stdout = move || {
+            let mut buf = Vec::new();
             if let Some(ref mut r) = stdout {
-                let _ = r.read_to_end(&mut out_buf);
+                let _ = r.read_to_end(&mut buf);
             }
-            let err_buf = err_handle.join().unwrap_or_default();
-            (out_buf, err_buf)
-        })
+            buf
+        };
+        let mut stderr = child.stderr.take();
+        let draining = drain.filter(|drain| match stderr.take() {
+            Some(pipe) => match drain.pipes.send(pipe) {
+                Ok(()) => true,
+                Err(unsent) => {
+                    stderr = Some(unsent.0);
+                    false
+                }
+            },
+            None => false,
+        });
+        if let Some(drain) = draining {
+            let out_buf = read_stdout();
+            (out_buf, drain.output.recv().unwrap_or_default())
+        } else {
+            thread::scope(|s| {
+                let err_handle = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut r) = stderr {
+                        let _ = r.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let out_buf = read_stdout();
+                let err_buf = err_handle.join().unwrap_or_default();
+                (out_buf, err_buf)
+            })
+        }
     };
 
     let exit_code = match child.wait() {

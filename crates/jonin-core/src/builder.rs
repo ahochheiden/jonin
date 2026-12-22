@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor};
+use jonin_exec::{ActionSpec, DepMode, Executor, LocalExecutor, EXIT_INTERRUPTED};
 use jonin_fs::{
     stat_path, to_cached, ExtraStates, FsView, HashFs, SyncReport, SyncScope, WatchmanMode,
 };
@@ -325,8 +325,9 @@ pub fn run_build_with_executor<E: Executor>(
     let mut deps_log = DepsLogAppender::new(state_dir.join(".ninja_deps"));
     let mut last_checkpoint = Instant::now();
     let mut db_writer: Option<thread::JoinHandle<()>> = None;
+    let mut command_interrupted = false;
 
-    while sched.remaining() > 0 && !interrupted() {
+    while sched.remaining() > 0 && !interrupted() && !command_interrupted {
         sched.pressure = mem_monitor.sample();
         while failures < max_failures && sched.has_ready() {
             let slot = if let Some(client) = jobserver_client.as_mut() {
@@ -469,8 +470,14 @@ pub fn run_build_with_executor<E: Executor>(
 
         for res in completed {
             let edge = res.edge;
-            if interrupted() {
-                in_flight.remove(&edge);
+            command_interrupted |= res.exit_code == EXIT_INTERRUPTED;
+            if interrupted() || command_interrupted {
+                if let (Some(client), Some(s)) = (
+                    jobserver_client.as_mut(),
+                    in_flight.remove(&edge).and_then(|entry| entry.slot),
+                ) {
+                    client.release(s);
+                }
                 interrupted_edges.push(edge);
                 continue;
             }
@@ -758,10 +765,17 @@ pub fn run_build_with_executor<E: Executor>(
         failures,
         build_start.elapsed().as_millis() as u64,
     );
+    if let Some(client) = jobserver_client.as_mut() {
+        for entry in in_flight.values_mut() {
+            if let Some(s) = entry.slot.take() {
+                client.release(s);
+            }
+        }
+    }
     drop(jobserver_client);
     drop(pool);
 
-    let was_interrupted = interrupted();
+    let was_interrupted = interrupted() || command_interrupted;
     if was_interrupted {
         interrupted_edges.extend(in_flight.keys());
         for _ in 0..50 {
@@ -778,7 +792,7 @@ pub fn run_build_with_executor<E: Executor>(
         for &edge in &interrupted_edges {
             remove_interrupted_outputs(graph, &hfs, &opts.base_dir, edge);
         }
-        exit_code = 130;
+        exit_code = EXIT_INTERRUPTED;
     }
     let stuck = exit_code == 0 && sched.remaining() > 0;
     if stuck {
@@ -1531,6 +1545,41 @@ mod tests {
         assert_eq!(summary.failures, 2);
         assert_eq!(summary.edges_run, 2);
         assert_eq!(summary.exit_code, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_stops_as_interrupted_when_a_command_is_interrupted() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-ctrlc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let interrupted_cmd = if cfg!(windows) {
+            "exit /b -1073741510"
+        } else {
+            "kill -INT $$$$"
+        };
+        let manifest = format!(
+            "rule stop\n  command = {interrupted_cmd}\nbuild f1: stop\nbuild f2: stop\ndefault f1 f2\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            keep_going: 0,
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let summary = run_build(&mut graph, &mut db, &opts).expect("run build");
+        assert_eq!(
+            (summary.failures, summary.edges_run, summary.exit_code),
+            (0, 0, EXIT_INTERRUPTED)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

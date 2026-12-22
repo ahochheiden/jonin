@@ -11,6 +11,8 @@ use jonin_graph::{EdgeId, NodeId, PathStyle, PoolId};
 
 pub use local::LocalExecutor;
 
+pub const EXIT_INTERRUPTED: i32 = 130;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TaskHandle(pub u64);
 

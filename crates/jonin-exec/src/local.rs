@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, Stdio};
+use std::process::{ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -13,7 +13,7 @@ use jonin_fs::{digest_path, stat_path};
 use jonin_graph::canonicalize_path;
 use jonin_state::{file_fingerprint, parse_depfile, parse_msvc_show_includes, CachedFileState};
 
-use crate::{ActionResult, ActionSpec, DepMode, Executor, TaskHandle};
+use crate::{ActionResult, ActionSpec, DepMode, Executor, TaskHandle, EXIT_INTERRUPTED};
 
 #[derive(Default)]
 struct WorkQueue {
@@ -437,7 +437,7 @@ fn run_command_with_rss(
     };
 
     let exit_code = match child.wait() {
-        Ok(status) => status.code().unwrap_or(1),
+        Ok(status) => exit_code_of(status),
         Err(err) => {
             return (
                 1,
@@ -455,6 +455,21 @@ fn run_command_with_rss(
     #[cfg(not(windows))]
     let peak_rss = query_child_peak_rss(&child);
     (exit_code, out_bytes, err_bytes, peak_rss)
+}
+
+fn exit_code_of(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if matches!(status.signal(), Some(1 | 2 | 15)) {
+            return EXIT_INTERRUPTED;
+        }
+    }
+    match status.code() {
+        Some(code) if cfg!(windows) && code as u32 == 0xC000_013A => EXIT_INTERRUPTED,
+        Some(code) => code,
+        None => 1,
+    }
 }
 
 #[cfg(windows)]

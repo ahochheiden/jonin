@@ -54,6 +54,12 @@ pub struct RunOptions {
     pub event_format: EventFormat,
 }
 
+struct InFlight {
+    slot: Option<JobSlot>,
+    started: Instant,
+    label: String,
+}
+
 pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Default for RunOptions {
@@ -304,9 +310,8 @@ pub fn run_build_with_executor<E: Executor>(
         opts.keep_going
     };
 
-    let mut in_flight_slots: HashMap<EdgeId, Option<JobSlot>> = HashMap::new();
-    let mut in_flight_cmds: HashMap<EdgeId, String> = HashMap::new();
-    let mut in_flight_meta: HashMap<EdgeId, (Instant, String)> = HashMap::new();
+    let mut in_flight: HashMap<EdgeId, InFlight> = HashMap::new();
+    let mut interrupted_edges: Vec<EdgeId> = Vec::new();
     let mut edges_started = 0usize;
     let mut edges_run = 0usize;
     let mut failures = 0usize;
@@ -344,18 +349,24 @@ pub fn run_build_with_executor<E: Executor>(
             };
 
             let spec = build_action_spec(graph, edge, opts, &child_env, hfs.extra_states());
-            let cmd_for_fail = spec.command.clone();
-            in_flight_cmds.insert(edge, spec.command.clone());
-            in_flight_slots.insert(edge, slot);
+            in_flight.insert(
+                edge,
+                InFlight {
+                    slot,
+                    started: Instant::now(),
+                    label: String::new(),
+                },
+            );
 
             if let Err(err) = executor.submit(spec) {
                 if let (Some(client), Some(s)) = (
                     jobserver_client.as_mut(),
-                    in_flight_slots.remove(&edge).flatten(),
+                    in_flight.remove(&edge).and_then(|entry| entry.slot),
                 ) {
                     client.release(s);
                 }
-                in_flight_cmds.remove(&edge);
+                let mut cmd_for_fail = String::new();
+                graph.expand_edge_var(edge, "command", &mut cmd_for_fail);
                 sched.mark_failed(graph, edge);
                 failures += 1;
                 exit_code = 1;
@@ -394,7 +405,9 @@ pub fn run_build_with_executor<E: Executor>(
                     format_status_line(graph, edge, opts.verbose, &mut status_label);
                 }
                 if printer.is_multiline() {
-                    in_flight_meta.insert(edge, (Instant::now(), status_label.clone()));
+                    if let Some(entry) = in_flight.get_mut(&edge) {
+                        entry.label.clone_from(&status_label);
+                    }
                 }
                 if events.is_enabled() {
                     let outs: Vec<&str> = graph
@@ -419,7 +432,7 @@ pub fn run_build_with_executor<E: Executor>(
         if printer.is_multiline() {
             render_multiline_snapshot(
                 &mut printer,
-                &in_flight_meta,
+                &in_flight,
                 ProgressSnapshot {
                     started: edges_started,
                     finished: edges_run,
@@ -457,17 +470,20 @@ pub fn run_build_with_executor<E: Executor>(
         for res in completed {
             let edge = res.edge;
             if interrupted() {
-                in_flight_slots.remove(&edge);
+                in_flight.remove(&edge);
+                interrupted_edges.push(edge);
                 continue;
             }
-            in_flight_meta.remove(&edge);
             if let (Some(client), Some(s)) = (
                 jobserver_client.as_mut(),
-                in_flight_slots.remove(&edge).flatten(),
+                in_flight.remove(&edge).and_then(|entry| entry.slot),
             ) {
                 client.release(s);
             }
-            let cmd = in_flight_cmds.remove(&edge).unwrap_or_default();
+            let mut cmd = String::new();
+            if res.exit_code != 0 || opts.verbose {
+                graph.expand_edge_var(edge, "command", &mut cmd);
+            }
             edges_run += 1;
 
             format_status_line(graph, edge, opts.verbose, &mut status_label);
@@ -725,7 +741,7 @@ pub fn run_build_with_executor<E: Executor>(
     if printer.is_multiline() {
         render_multiline_snapshot(
             &mut printer,
-            &in_flight_meta,
+            &in_flight,
             ProgressSnapshot {
                 started: edges_started,
                 finished: edges_run,
@@ -747,18 +763,19 @@ pub fn run_build_with_executor<E: Executor>(
 
     let was_interrupted = interrupted();
     if was_interrupted {
+        interrupted_edges.extend(in_flight.keys());
         for _ in 0..50 {
-            if in_flight_slots.is_empty() {
+            if in_flight.is_empty() {
                 break;
             }
             let finished = executor
                 .poll_completed(Some(Duration::from_millis(100)))
                 .unwrap_or_default();
             for res in finished {
-                in_flight_slots.remove(&res.edge);
+                in_flight.remove(&res.edge);
             }
         }
-        for &edge in in_flight_cmds.keys() {
+        for &edge in &interrupted_edges {
             remove_interrupted_outputs(graph, &hfs, &opts.base_dir, edge);
         }
         exit_code = 130;
@@ -989,16 +1006,16 @@ fn edge_prev_elapsed_ms(
 
 fn render_multiline_snapshot(
     printer: &mut StatusPrinter,
-    in_flight_meta: &HashMap<EdgeId, (Instant, String)>,
+    in_flight: &HashMap<EdgeId, InFlight>,
     snap: ProgressSnapshot,
     force: bool,
 ) {
     let now = Instant::now();
-    let mut active: Vec<ActiveTaskDisplay<'_>> = in_flight_meta
+    let mut active: Vec<ActiveTaskDisplay<'_>> = in_flight
         .values()
-        .map(|(started, label)| ActiveTaskDisplay {
-            label: label.as_str(),
-            elapsed: now.saturating_duration_since(*started),
+        .map(|entry| ActiveTaskDisplay {
+            label: entry.label.as_str(),
+            elapsed: now.saturating_duration_since(entry.started),
         })
         .collect();
     active.sort_by(|a, b| b.elapsed.cmp(&a.elapsed).then_with(|| a.label.cmp(b.label)));

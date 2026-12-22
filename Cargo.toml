@@ -25,7 +25,6 @@ hashbrown = "0.16"
 memchr = "2"
 mimalloc = "0.1"
 rayon = "1"
-watchman-rs-client = { git = "https://github.com/ahochheiden/watchman-rs", rev = "4bb63e664ad61f85b960772c0883432b0923aafa" }
 jonin-graph = { path = "crates/jonin-graph" }
 jonin-parse = { path = "crates/jonin-parse" }
 jonin-fs = { path = "crates/jonin-fs" }

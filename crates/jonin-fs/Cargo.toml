@@ -15,4 +15,6 @@ hashbrown = { workspace = true }
 jonin-graph = { workspace = true }
 jonin-state = { workspace = true }
 rayon = { workspace = true }
-watchman-rs-client = { workspace = true }
+
+[features]
+watchman = []

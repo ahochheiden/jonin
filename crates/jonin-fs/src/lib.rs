@@ -10,7 +10,7 @@ pub use hashfs::{
     from_cached, manifests_fresh, to_cached, ExtraStates, HashFs, SyncReport, SyncScope,
 };
 pub use stat::{digest_path, stat_batch, stat_path};
-pub use watchman::{query_watchman, WatchmanDelta, WatchmanMode};
+pub use watchman::{query_watchman, WatchmanDelta, WatchmanError, WatchmanMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest(pub [u8; 32]);

@@ -19,3 +19,6 @@ jonin-core = { workspace = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 mimalloc = { workspace = true }
+
+[features]
+watchman = ["jonin-core/watchman"]

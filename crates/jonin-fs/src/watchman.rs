@@ -1,7 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use jonin_graph::{canonicalize_path, PathStyle};
+#[cfg(feature = "watchman")]
 use watchman_rs_client::{Client, NameQuery, Root, Since};
+
+#[cfg(feature = "watchman")]
+pub type WatchmanError = watchman_rs_client::Error;
+#[cfg(not(feature = "watchman"))]
+pub type WatchmanError = std::io::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WatchmanMode {
@@ -41,7 +47,7 @@ pub fn query_watchman(
     prev_clock: Option<&str>,
     path_style: PathStyle,
     mode: WatchmanMode,
-) -> Result<Option<WatchmanDelta>, watchman_rs_client::Error> {
+) -> Result<Option<WatchmanDelta>, WatchmanError> {
     let saved = match (prev_root, prev_clock) {
         (Some(r), Some(c)) => vec![(r.to_owned(), c.to_owned())],
         _ => Vec::new(),
@@ -58,11 +64,38 @@ pub fn query_watchman_roots(
     saved_clocks: &[(String, String)],
     path_style: PathStyle,
     mode: WatchmanMode,
-) -> Result<Vec<WatchmanDelta>, watchman_rs_client::Error> {
+) -> Result<Vec<WatchmanDelta>, WatchmanError> {
     if mode == WatchmanMode::Off {
         return Ok(Vec::new());
     }
+    query_roots(build_dir, extra_dirs, saved_clocks, path_style, mode)
+}
 
+#[cfg(not(feature = "watchman"))]
+fn query_roots(
+    _build_dir: &Path,
+    _extra_dirs: &[PathBuf],
+    _saved_clocks: &[(String, String)],
+    _path_style: PathStyle,
+    mode: WatchmanMode,
+) -> Result<Vec<WatchmanDelta>, WatchmanError> {
+    if mode == WatchmanMode::Force {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "jonin was built without the `watchman` feature",
+        ));
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(feature = "watchman")]
+fn query_roots(
+    build_dir: &Path,
+    extra_dirs: &[PathBuf],
+    saved_clocks: &[(String, String)],
+    path_style: PathStyle,
+    mode: WatchmanMode,
+) -> Result<Vec<WatchmanDelta>, WatchmanError> {
     let mut client = match Client::connect() {
         Ok(c) => c,
         Err(err) => {

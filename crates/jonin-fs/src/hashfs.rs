@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::stat::{digest_path, stat_batch, stat_path};
 use crate::watchman::{
     join_root_rel, normalize_root_path, paths_equal, query_watchman_roots, WatchmanDelta,
-    WatchmanMode,
+    WatchmanError, WatchmanMode,
 };
 use crate::{Digest, FileState, FsView};
 
@@ -321,7 +321,7 @@ impl HashFs {
         graph: &Graph,
         db: &BuildDb,
         mode: WatchmanMode,
-    ) -> Result<SyncReport, watchman_rs_client::Error> {
+    ) -> Result<SyncReport, WatchmanError> {
         self.sync_scoped(graph, db, mode, None)
     }
 
@@ -333,7 +333,7 @@ impl HashFs {
         db: &BuildDb,
         mode: WatchmanMode,
         scope: Option<&SyncScope<'_>>,
-    ) -> Result<SyncReport, watchman_rs_client::Error> {
+    ) -> Result<SyncReport, WatchmanError> {
         let extra_dirs = discover_source_roots(&self.base_dir, graph);
         let saved_clocks = db.all_watchman_clocks();
         let deltas = query_watchman_roots(

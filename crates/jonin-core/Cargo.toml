@@ -17,3 +17,6 @@ rayon = { workspace = true }
 jonin-parse = { workspace = true }
 jonin-sched = { workspace = true }
 jonin-state = { workspace = true }
+
+[features]
+watchman = ["jonin-fs/watchman"]

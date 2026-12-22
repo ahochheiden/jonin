@@ -86,6 +86,12 @@ pub fn collect_sync_scope(
                     if idx < dep_seen.len() && !dep_seen[idx] {
                         dep_seen[idx] = true;
                         wanted_db_paths.push(dep_id);
+                        if let Some(node) = fs.dep_node(dep_id) {
+                            if !node_seen[node.0 as usize] {
+                                node_seen[node.0 as usize] = true;
+                                wanted_nodes.push(node);
+                            }
+                        }
                     }
                 }
             }
@@ -115,10 +121,18 @@ pub fn compute_plan_for_edges(
     topo_edges: Vec<EdgeId>,
     collect_explanations: bool,
 ) -> Result<BuildPlan, PlanError> {
-    let self_reasons: Vec<Result<Option<String>, PlanError>> = topo_edges
+    type SelfCheck = Result<(Option<String>, Vec<EdgeId>), PlanError>;
+    let self_checks: Vec<SelfCheck> = topo_edges
         .par_iter()
         .map_init(String::new, |cmd_scratch, &edge| {
-            edge_self_dirty_reason(graph, fs, db, edge, collect_explanations, cmd_scratch)
+            let reason =
+                edge_self_dirty_reason(graph, fs, db, edge, collect_explanations, cmd_scratch)?;
+            let producers = if reason.is_none() {
+                discovered_dep_producers(graph, fs, db, edge)
+            } else {
+                Vec::new()
+            };
+            Ok((reason, producers))
         })
         .collect();
 
@@ -126,15 +140,16 @@ pub fn compute_plan_for_edges(
     let mut dirty_edges = Vec::new();
     let mut explanations = Vec::new();
 
-    for (&edge, self_reason) in topo_edges.iter().zip(self_reasons) {
-        let self_reason = self_reason?;
+    for (&edge, self_check) in topo_edges.iter().zip(self_checks) {
+        let (self_reason, producers) = self_check?;
+        let dirty_producer = || {
+            producers
+                .iter()
+                .find(|producer| is_dirty[producer.0 as usize])
+                .and_then(|&producer| graph.edge_all_outputs(producer).first().copied())
+        };
         let reason = dirty_input(graph, edge, &is_dirty)
-            .or_else(|| {
-                self_reason
-                    .is_none()
-                    .then(|| dirty_discovered_dep(graph, fs, db, edge, &is_dirty))
-                    .flatten()
-            })
+            .or_else(dirty_producer)
             .map(|input| {
                 if collect_explanations {
                     let out = graph.edge_all_outputs(edge).first();
@@ -199,23 +214,45 @@ pub(crate) fn node_record<'a>(
     db.get_record_by_id(fs.node_db_path(graph, db, node)?)
 }
 
-fn dirty_discovered_dep(
-    graph: &Graph,
-    fs: &HashFs,
-    db: &BuildDb,
-    edge: EdgeId,
-    is_dirty: &[bool],
-) -> Option<NodeId> {
-    let primary = graph.edge_all_outputs(edge).first()?;
-    let rec = node_record(graph, fs, db, *primary)?;
-    db.record_dep_ids(rec)
+fn discovered_dep_producers(graph: &Graph, fs: &HashFs, db: &BuildDb, edge: EdgeId) -> Vec<EdgeId> {
+    let Some(rec) = graph
+        .edge_all_outputs(edge)
+        .first()
+        .and_then(|&primary| node_record(graph, fs, db, primary))
+    else {
+        return Vec::new();
+    };
+    let mut producers = Vec::new();
+    let mut pending = Vec::new();
+    let mut seen_phony = Vec::new();
+    for node in db
+        .record_dep_ids(rec)
         .iter()
         .filter_map(|&dep_id| fs.dep_node(dep_id))
-        .find(|&node| {
-            graph
-                .node_in_edge(node)
-                .is_some_and(|in_edge| is_dirty[in_edge.0 as usize])
-        })
+    {
+        pending.extend(graph.node_in_edge(node));
+        while let Some(producer) = pending.pop() {
+            if graph.is_phony_edge(producer) {
+                if seen_phony.contains(&producer) {
+                    continue;
+                }
+                seen_phony.push(producer);
+                let ei = producer.0 as usize;
+                let count =
+                    (graph.edge_io[ei].explicit_in + graph.edge_io[ei].implicit_in) as usize;
+                pending.extend(
+                    graph.edge_all_inputs(producer)[..count]
+                        .iter()
+                        .filter_map(|&input| graph.node_in_edge(input)),
+                );
+            } else if producer != edge && producers.last() != Some(&producer) {
+                producers.push(producer);
+            }
+        }
+    }
+    producers.sort_unstable();
+    producers.dedup();
+    producers
 }
 
 fn resolve_targets(graph: &Graph, requested: &[String]) -> Result<Vec<NodeId>, PlanError> {

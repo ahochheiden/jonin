@@ -1292,6 +1292,99 @@ mod tests {
     }
 
     #[test]
+    fn build_tracks_generated_dep_recorded_by_absolute_path_through_phony_alias() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-abs-dep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+        fs::write(dir.join("src.c"), b"v1").expect("write src.c");
+
+        let abs_header = dir.join("gen.h").to_string_lossy().replace('\\', "/");
+        let alias = abs_header.replace(':', "$:").replace(' ', "$ ");
+        let (copy_cmd, cc_cmd) = if cfg!(windows) {
+            (
+                "copy /y $in $out > nul",
+                format!("cmd /c \"echo x> $out & echo $out: {abs_header}> $out.d\""),
+            )
+        } else {
+            (
+                "cp $in $out",
+                format!("echo x > $out && echo \"$out: {abs_header}\" > $out.d"),
+            )
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nrule cc\n  command = {cc_cmd}\n  depfile = $out.d\n  deps = gcc\nbuild gen.h: cp a.txt\nbuild {alias}: phony gen.h\nbuild headers: phony gen.h\nbuild obj.o: cc src.c || headers\ndefault obj.o\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(2),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("clean build");
+        assert_eq!((r1.failures, r1.edges_run), (0, 2));
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("null build");
+        assert_eq!((r2.failures, r2.edges_run), (0, 0));
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(dir.join("a.txt"), b"v2 longer").expect("edit a.txt");
+        let r3 = run_build(&mut graph, &mut db, &opts).expect("generated header build");
+        assert_eq!((r3.failures, r3.edges_run), (0, 2));
+        let r4 = run_build(&mut graph, &mut db, &opts).expect("null build 2");
+        assert_eq!((r4.failures, r4.edges_run), (0, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_of_one_target_keeps_an_absolute_generated_dep_clean() {
+        let dir = std::env::temp_dir().join(format!("jonin-e2e-abs-part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("a.txt"), b"v1").expect("write a.txt");
+        fs::write(dir.join("src.c"), b"v1").expect("write src.c");
+
+        let abs_header = dir.join("gen.h").to_string_lossy().replace('\\', "/");
+        let (copy_cmd, cc_cmd) = if cfg!(windows) {
+            (
+                "copy /y $in $out > nul",
+                format!("cmd /c \"echo x> $out & echo $out: {abs_header}> $out.d\""),
+            )
+        } else {
+            (
+                "cp $in $out",
+                format!("echo x > $out && echo \"$out: {abs_header}\" > $out.d"),
+            )
+        };
+        let manifest = format!(
+            "rule cp\n  command = {copy_cmd}\nrule cc\n  command = {cc_cmd}\n  depfile = $out.d\n  deps = gcc\nbuild gen.h: cp a.txt\nbuild obj.o: cc src.c\nbuild all: phony gen.h obj.o\ndefault all\n"
+        );
+
+        let mut graph = parse_str(&manifest).expect("parse");
+        let mut db = BuildDb::new();
+        let mut opts = RunOptions {
+            base_dir: dir.clone(),
+            jobs: Some(1),
+            quiet: true,
+            watchman: WatchmanMode::Off,
+            ..RunOptions::default()
+        };
+
+        let r1 = run_build(&mut graph, &mut db, &opts).expect("full build");
+        assert_eq!((r1.failures, r1.edges_run), (0, 2));
+        opts.targets = vec![String::from("obj.o")];
+        let r2 = run_build(&mut graph, &mut db, &opts).expect("one target build");
+        assert_eq!((r2.failures, r2.edges_run), (0, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn build_reruns_edge_with_always_dirty_phony_input_after_unchanged_upstream() {
         let dir = std::env::temp_dir().join(format!("jonin-e2e-always-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

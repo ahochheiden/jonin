@@ -49,6 +49,15 @@ fn cached_node_state(
     }
 }
 
+fn node_under_base(graph: &Graph, base_prefix: &str, path: &str) -> Option<NodeId> {
+    let style = graph.path_style;
+    if !is_absolute_canonical(path, style) {
+        return None;
+    }
+    let abs = normalize_abs_str(path, style);
+    graph.find_node(strip_root_prefix(&abs, base_prefix, style)?)
+}
+
 fn linked_node(db_path_nodes: &[u32], graph: &Graph, id: DbPathId, path: &str) -> Option<NodeId> {
     match db_path_nodes.get(id as usize) {
         Some(&NOT_A_NODE) => None,
@@ -109,6 +118,7 @@ pub struct HashFs {
     invalidations_exported: bool,
     extra_states: Arc<ExtraStates>,
     use_digests: bool,
+    base_prefix: Option<String>,
 }
 
 impl HashFs {
@@ -129,6 +139,7 @@ impl HashFs {
             node_db_paths: Vec::new(),
             invalidations_exported: false,
             use_digests,
+            base_prefix: None,
         }
     }
 
@@ -170,6 +181,16 @@ impl HashFs {
         self.db_path_nodes = vec![NOT_A_NODE; db.path_count()];
         for (node, &id) in self.node_db_paths.iter().enumerate() {
             self.db_path_nodes[id as usize] = node as u32;
+        }
+        let base_prefix = normalize_root_path(&self.base_dir, graph.path_style);
+        let under_base: Vec<(DbPathId, NodeId)> = (0..db.path_count() as DbPathId)
+            .into_par_iter()
+            .filter_map(|id| {
+                node_under_base(graph, &base_prefix, db.path_str(id)).map(|node| (id, node))
+            })
+            .collect();
+        for (id, node) in under_base {
+            self.db_path_nodes[id as usize] = node.0;
         }
     }
 
@@ -257,9 +278,12 @@ impl HashFs {
             self.db_path_nodes.resize(idx + 1, UNKNOWN_NODE);
         }
         if self.db_path_nodes[idx] == UNKNOWN_NODE {
-            self.db_path_nodes[idx] = graph
-                .find_node(db.path_str(id))
-                .map_or(NOT_A_NODE, |node| node.0);
+            let path = db.path_str(id);
+            let base_prefix = self
+                .base_prefix
+                .get_or_insert_with(|| normalize_root_path(&self.base_dir, graph.path_style));
+            let node = node_under_base(graph, base_prefix, path).or_else(|| graph.find_node(path));
+            self.db_path_nodes[idx] = node.map_or(NOT_A_NODE, |node| node.0);
         }
         self.dep_node(id)
     }
